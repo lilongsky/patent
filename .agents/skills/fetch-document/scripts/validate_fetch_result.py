@@ -215,9 +215,40 @@ def template_for_mode(
     return template
 
 
-def workspace_publication_number(workspace_root: Path) -> str:
+def workspace_publication_number(
+    workspace_root: Path, *, registered_attempt: dict | None = None,
+    workflow_state: dict | None = None, task_key: str | None = None,
+    attempt_id: str | None = None,
+) -> str:
     if not workspace_root.is_absolute():
         raise ValueError("workspace_root must be absolute")
+    scripts = Path(__file__).resolve().parents[4] / "scripts"
+    if workflow_state is None and (workspace_root / "workflow_state.json").exists():
+        spec = importlib.util.spec_from_file_location("fetch_identity_state", scripts / "update_workflow_state.py")
+        assert spec and spec.loader
+        updater = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(updater)
+        payload, _mode = updater.read_state_readonly(workspace_root / "workflow_state.json")
+        workflow_state = json.loads(payload)
+    task = workflow_state.get("tasks", {}).get(task_key) if isinstance(workflow_state, dict) else None
+    if registered_attempt is None and isinstance(task, dict):
+        matches = [item for item in task.get("attempts", []) if item.get("attempt_id") == attempt_id]
+        if len(matches) == 1:
+            registered_attempt = matches[0]
+    if isinstance(registered_attempt, dict) and registered_attempt.get("reply_round_id"):
+        spec = importlib.util.spec_from_file_location("fetch_identity_reply", scripts / "reply_fetch_context.py")
+        assert spec and spec.loader
+        context = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(context)
+        expected = registered_attempt.get("reply_fetch_context")
+        if not isinstance(expected, dict) or not isinstance(workflow_state, dict):
+            raise ValueError("Reply Fetch requires its registered identity context")
+        observed = context.derive(workspace_root, workflow_state, registered_attempt["reply_round_id"], registered_attempt.get("doc_id"))
+        if observed != expected:
+            raise ValueError("Reply Fetch identity context changed")
+        return observed["task_id"]
+    if isinstance(task, dict) and task.get("reply_round_id"):
+        raise ValueError("Reply Fetch requires its registered attempt identity context")
     try:
         task_info = json.loads((workspace_root.resolve() / "task_info.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -994,8 +1025,11 @@ def validate_result(
         if expected_input_origin is not None and input_origin != expected_input_origin:
             errors.append("comparative_docs input_origin does not match CLI input")
         try:
-            publication_number = workspace_publication_number(workspace_root)
-        except ValueError as exc:
+            publication_number = workspace_publication_number(
+                workspace_root, registered_attempt=registered_attempt,
+                workflow_state=workflow_state, task_key=task_key, attempt_id=attempt_id,
+            )
+        except (OSError, ValueError) as exc:
             errors.append(str(exc))
         else:
             if result.get("task_id") != publication_number:
@@ -1523,7 +1557,7 @@ def main() -> int:
 
     if args.print_template:
         try:
-            task_id = workspace_publication_number(args.workspace_root) if args.mode == "comparative_docs" else None
+            task_id = workspace_publication_number(args.workspace_root, task_key=args.task_key, attempt_id=args.attempt_id) if args.mode == "comparative_docs" else None
             print(json.dumps(template_for_mode(
                 args.mode, load_contract(), input_origin=args.input_origin, task_id=task_id,
             ), indent=2))
@@ -1541,8 +1575,20 @@ def main() -> int:
     registered_attempt = None
     state_path = args.workspace_root / "workflow_state.json"
     try:
-        state_value = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
+        if state_path.exists():
+            scripts = Path(__file__).resolve().parents[4] / "scripts"
+            spec = importlib.util.spec_from_file_location("fetch_cli_committed_state", scripts / "update_workflow_state.py")
+            assert spec and spec.loader
+            updater = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(updater)
+            payload, _mode = updater.read_state_readonly(state_path)
+            state_value = json.loads(payload)
+        else:
+            state_value = None
+    except (OSError, UnicodeError, ValueError) as exc:
+        print(f"invalid committed workflow state: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(state_value, dict):
         state_value = None
     if isinstance(state_value, dict):
         workflow_state = state_value

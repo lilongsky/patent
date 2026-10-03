@@ -10,6 +10,7 @@ import unittest
 from tests import test_coordinator_v7_acceptance as acceptance
 from tests import test_prepare_report_result as report_result
 from tests import test_case_completion as completed_case
+from scripts import report_semantics
 
 
 class ReportFailureDisclosureInputTests(unittest.TestCase):
@@ -64,7 +65,7 @@ class ReportFailureDisclosureInputTests(unittest.TestCase):
             completed = subprocess.run(["python3", str(f.checkout / "scripts/prepare_report_manifest.py"), "--workspace-root", str(f.case), "--attempt-id", dispatch["attempt_id"], "--current-evidence", "--follow-up-file", relative], capture_output=True, text=True)
             self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
             lines.extend(["", "### 后续检索建议", "", "#### " + suggestion["search_purpose"], "目标特征：" + "、".join(suggestion["target_features"]), "中文检索式：", "```text", suggestion["query_zh"], "```", "英文检索式：", "```text", suggestion["query_en"], "```"])
-        lines.extend(["", "## 最终结论", "失败获取事实不构成可引证现有技术。", "", "<!-- REPORT_END -->", ""])
+        lines.extend(["", report_semantics.evidence_markdown(dispatch["role_io"]["report_semantics"]), "", report_semantics.conclusion_markdown(dispatch["role_io"]["report_semantics"]), "", "<!-- REPORT_END -->", ""])
         (f.case / dispatch["draft_file"]).write_text("\n".join(lines))
 
     def test_legacy_unhashed_fetch_and_h_sources_pass_full_report_cli_without_rewriting_history(self):

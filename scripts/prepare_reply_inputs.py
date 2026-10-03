@@ -541,7 +541,7 @@ def validate_selected_current_claims(
     target_round_id: str | None,
     application_number: str | None,
 ) -> dict:
-    """Accept unchanged claims only when a selected case-document already verified this exact file."""
+    """Reuse the exact authoritative claims selected in a prior round."""
     try:
         snapshot = SECURITY.read_path(path, "registered_current_claims")
     except SECURITY.SecurityError as exc:
@@ -592,18 +592,29 @@ def validate_selected_current_claims(
         normalized = REPLY_VALIDATOR.validate_selected_case_documents(
             workspace_root, state, round_id, round_state, manifest, require_all=False, errors=errors
         )
-        pointer = round_state.get("selected_case_documents", {}).get("current_claims") if isinstance(round_state.get("selected_case_documents"), dict) else None
-        if not errors and normalized.get("current_claims") == relative and isinstance(pointer, dict):
+        pointers = round_state.get("selected_case_documents")
+        if errors or not isinstance(pointers, dict):
+            continue
+        # An amendment accepted as this round's authoritative text is the
+        # current text for a later unchanged reply.  Keep its source role and
+        # immutable selection identity rather than relabeling the old result.
+        source_role = "amended_claims" if isinstance(pointers.get("amended_claims"), dict) else "current_claims"
+        pointer = pointers.get(source_role)
+        if normalized.get(source_role) == relative and isinstance(pointer, dict):
+            if pointer.get("file_sha256") != expected_sha256:
+                continue
             return {
                 "reply_round_id": round_id,
+                "source_role": source_role,
                 "task_key": pointer.get("task_key"),
                 "attempt_id": pointer.get("attempt_id"),
                 "result_file": pointer.get("result_file"),
+                "result_sha256": pointer.get("result_sha256"),
                 "file_path": relative,
                 "file_sha256": expected_sha256,
                 "_content": snapshot.data,
             }
-    raise ValueError("registered_current_claims must exactly match a completed selected current_claims case-document")
+    raise ValueError("registered_current_claims must exactly match a completed selected current_claims case-document or selected amended_claims case-document")
 
 
 def main() -> int:

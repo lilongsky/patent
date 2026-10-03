@@ -16,7 +16,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.reply_test_helpers import ensure_selection_snapshots
+from tests.reply_test_helpers import ensure_selection_snapshots, claim_features, comparison_rows, judge_legal_conclusions
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -325,7 +325,7 @@ class ReplyRepairAcceptanceTest(unittest.TestCase):
             attempt_dir = self.root / "attempts" / f"fetch_{doc_id}_oa_03" / "attempt_001"
             fulltext = attempt_dir / "artifacts" / "fulltext.md"
             fulltext.parent.mkdir(parents=True, exist_ok=True)
-            text = f"{doc_id} selected fulltext\nclaims 1-6\n"
+            text = f"{doc_id} selected fulltext\nclaims 1-6\n" + "\n".join(claim["text"] for claim in self.fixture.claims) + "\n"
             fulltext.write_text(text, encoding="utf-8")
             result = {
                 "task_key": f"fetch_{doc_id}_oa_03",
@@ -439,14 +439,7 @@ class ReplyRepairAcceptanceTest(unittest.TestCase):
             "task_info_file": task_info_file,
             "task_info_sha256": task_info_hash,
             "claims_sha256": VALIDATOR.sha256_json(self.fixture.claims),
-            "atomic_features": [
-                {
-                    "id": f"F{number}",
-                    "source_claim": number,
-                    "translation_variants_en": ["device", "apparatus"],
-                }
-                for number in range(1, 7)
-            ],
+            "atomic_features": claim_features(self.fixture.claims),
         }
         write_json(self.root / result_file, result)
         self._set_result_hash("reply-feature:oa_03", result_file)
@@ -464,18 +457,18 @@ class ReplyRepairAcceptanceTest(unittest.TestCase):
             "feature_result_sha256": sha(self.root / feature_file),
             "selected_fulltext_file": self._selected_fulltext(doc_id),
             "selected_fulltext_sha256": sha(self.root / self._selected_fulltext(doc_id)),
-            "feature_matrix": [
-                {"feature_id": f"F{number}", "match_status": "missing"}
-                for number in range(1, 7)
-            ],
+            "feature_matrix": comparison_rows(claim_features(self.fixture.claims), full=True),
         }
         write_json(self.root / result_file, result)
         self._set_result_hash(f"reply-compare:oa_03:{doc_id}", result_file)
 
     def _judge_result(self, result_file: str, feature_file: str, compare_files: list[str], precheck_file: str):
         result = {
+            **judge_legal_conclusions(self.fixture.claims, doc_ids=[json.loads((self.root / path).read_text())["doc_id"] for path in compare_files]),
             "task_key": "reply-judge:oa_03",
             "attempt_id": "attempt_001",
+            "oa_citations_file": self._round()["oa_citations_file"],
+            "oa_citations_sha256": self._round()["oa_citations_sha256"],
             "task_info_file": self._round()["oa_task_info_file"],
             "task_info_sha256": self._round()["oa_task_info_sha256"],
             "claims_sha256": VALIDATOR.sha256_json(self.fixture.claims),

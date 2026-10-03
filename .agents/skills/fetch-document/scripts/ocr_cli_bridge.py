@@ -18,10 +18,12 @@ import json
 import os
 import re
 import selectors
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from pathlib import Path
@@ -29,6 +31,8 @@ from typing import Any, Sequence
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(PROJECT_ROOT / "mcp_servers_mac"))
+from mcp_ocr_lifecycle import terminate_process_tree
 CONFIG_PATH = PROJECT_ROOT / ".codex" / "config.toml"
 OCR_TOOL_NAME = "paddleocr_vl"
 PADDLE_SERVER = "PaddleOCR-VL"
@@ -600,6 +604,7 @@ def _invoke_provider(provider: ProviderConfig, spec: Preflight) -> ProviderOutco
             stdout=subprocess.PIPE,
             stderr=stderr_capture,
             bufsize=0,
+            start_new_session=True,
         )
     except (OSError, ValueError):
         failed = make_outcome("unavailable", "provider_unavailable")
@@ -687,6 +692,11 @@ def _invoke_provider(provider: ProviderConfig, spec: Preflight) -> ProviderOutco
                 summary=summary,
             )
         raise ProtocolFailure("provider returned an invalid OCR summary status")
+    except BridgeFailure as exc:
+        if exc.error_code == "request_cancelled":
+            cancelled = make_outcome("cancelled", "request_cancelled")
+            exc.attempts = [_attempt_record(cancelled)]
+        raise
     except ProviderTimeout:
         return make_outcome("timeout", "provider_timeout")
     except ProtocolFailure as exc:
@@ -707,7 +717,15 @@ def _invoke_provider(provider: ProviderConfig, spec: Preflight) -> ProviderOutco
         )
     finally:
         returncode = process.poll()
-        _close_process(process)
+        try:
+            _close_process(process)
+        except BridgeFailure as exc:
+            if outcome is not None:
+                exc.attempts = [_attempt_record(outcome)]
+                _finish_provider_outcome(outcome, stderr_capture, returncode)
+            else:
+                stderr_capture.close()
+            raise
         if outcome is not None:
             _finish_provider_outcome(outcome, stderr_capture, returncode)
         else:
@@ -717,24 +735,31 @@ def _invoke_provider(provider: ProviderConfig, spec: Preflight) -> ProviderOutco
                 pass
 
 
+_provider_cleanup_depth = 0
+_request_cancelled = False
+
+
 def _close_process(process: Any) -> None:
+    global _provider_cleanup_depth
+    _provider_cleanup_depth += 1
     try:
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=1.0)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        pass
-    for stream_name in ("stdin", "stdout"):
-        stream = getattr(process, stream_name, None)
-        if stream is not None:
-            try:
-                stream.close()
-            except OSError:
-                pass
+        terminate_process_tree(process.pid)
+        process.wait(timeout=2.0)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise BridgeFailure(EXIT_PROVIDER, "provider_cleanup_failed", "OCR process tree cleanup failed") from exc
+    finally:
+        for stream_name in ("stdin", "stdout"):
+            stream = getattr(process, stream_name, None)
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        _provider_cleanup_depth -= 1
+    # A signal received during cleanup must not interrupt the TERM grace,
+    # force-kill, or wait. Propagate it only after the owned tree has exited.
+    if _request_cancelled:
+        raise BridgeFailure(EXIT_PROVIDER, "request_cancelled", "OCR bridge request cancelled")
 
 
 def _attempt_record(outcome: ProviderOutcome) -> dict[str, Any]:
@@ -917,7 +942,7 @@ def _compact_json(value: dict[str, Any]) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _main_with_output(argv: Sequence[str] | None = None) -> int:
     try:
         args = _parse_args(sys.argv[1:] if argv is None else argv)
         result = run_bridge(
@@ -944,6 +969,33 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         )
         return EXIT_PROVIDER
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    global _request_cancelled
+    previous = {}
+    cancelled = False
+    previous_cancelled = _request_cancelled
+    _request_cancelled = False
+
+    def cancel(*_):
+        global _request_cancelled
+        nonlocal cancelled
+        if not cancelled:
+            cancelled = True
+            _request_cancelled = True
+            if not _provider_cleanup_depth:
+                raise BridgeFailure(EXIT_PROVIDER, "request_cancelled", "OCR bridge request cancelled")
+
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            previous[sig] = signal.signal(sig, cancel)
+    try:
+        return _main_with_output(argv)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        _request_cancelled = previous_cancelled
 
 
 if __name__ == "__main__":

@@ -253,7 +253,7 @@ def _selected_amendment(root: Path, state: dict[str, Any], round_id: str) -> tup
     return result, pointer, path, digest
 
 
-def _downstream_started(state: dict[str, Any], round_id: str) -> bool:
+def _downstream_started(state: dict[str, Any], round_id: str, root: Path) -> bool:
     running = state.get("running_tasks")
     if isinstance(running, list) and running:
         return True
@@ -268,6 +268,8 @@ def _downstream_started(state: dict[str, Any], round_id: str) -> bool:
         if isinstance(round_state, dict)
         else None
     )
+    handoff = round_state.get("full_review_handoff") if isinstance(round_state, dict) else None
+    prior_selections = handoff.get("prior_task_selections", {}) if isinstance(handoff, dict) else {}
     for task_key, task in tasks.items():
         if not isinstance(task, dict):
             continue
@@ -298,7 +300,38 @@ def _downstream_started(state: dict[str, Any], round_id: str) -> bool:
             # already scopes to the reply round.
             if task_key == f"amendment-review:oa_{round_id[3:5]}":
                 continue
+            if task.get("agent") == "fetch" and task.get("mode") == "comparative_docs":
+                selected = [item for item in task.get("attempts", []) if isinstance(item, dict)
+                    and item.get("attempt_id") == task.get("selected_attempt")]
+                if len(selected) == 1 and selected[0].get("status") in {"completed", "late_completed"} and isinstance(selected[0].get("reply_fetch_context"), dict):
+                    spec = importlib.util.spec_from_file_location("reply_builder_fetch_context", ROOT / "scripts/reply_fetch_context.py")
+                    assert spec and spec.loader
+                    context = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(context)
+                    expected = context.derive(root, state, round_id, str(task_key).removeprefix("fetch_"))
+                    if selected[0].get("reply_round_id") == round_id and selected[0]["reply_fetch_context"] == expected:
+                        snapshot = SECURITY.read_path(SECURITY.lexical_path(root, selected[0].get("output_file")), "selected Reply Fetch")
+                        if snapshot.digest != selected[0].get("result_sha256"):
+                            raise ValueError("selected Reply Fetch hash changed")
+                        continue
             attempts = task.get("attempts")
+            prior = prior_selections.get(task_key)
+            if isinstance(prior, dict) and isinstance(attempts, list):
+                prior_id = prior.get("attempt_id")
+                matches = [item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == prior_id]
+                terminal = all(isinstance(item, dict) and item.get("status") in {"completed", "late_completed", "failed", "interrupted"} for item in attempts)
+                bound_prior = (isinstance(prior_id, str) and task.get("selected_attempt") in {None, prior_id}
+                    and len(matches) == 1 and matches[0].get("status") in {"completed", "late_completed"}
+                    and all(matches[0].get(field) == prior.get(field) for field in ("result_sha256", "output_file", "attempt_dir")))
+                newer = any(isinstance(item, dict) and item.get("status") in {"completed", "late_completed"}
+                    and str(item.get("attempt_id")) > str(prior_id) for item in attempts)
+                if terminal and bound_prior and not newer:
+                    for item in attempts:
+                        if item.get("status") in {"completed", "late_completed"}:
+                            snapshot = SECURITY.read_path(SECURITY.lexical_path(root, item.get("output_file")), "prior Reply history")
+                            if snapshot.digest != item.get("result_sha256"):
+                                raise ValueError("full-review prior Reply history hash changed")
+                    attempts = [item for item in attempts if item.get("status") not in {"completed", "late_completed"}]
             if isinstance(attempts, list) and any(
                 isinstance(attempt, dict) and attempt.get("status") in {"running", "completed", "late_completed"}
                 for attempt in attempts
@@ -327,7 +360,7 @@ def _build_payload(root: Path, state: dict[str, Any], round_id: str) -> tuple[di
         raise ValueError("selected amendment claims_basis.claims_sha256 is invalid")
     if sha256_json(claims) != basis_sha:
         raise ValueError("selected claims do not match amendment-review claims_basis")
-    root_task_info = _load_json(root / "task_info.json", "root task_info.json")
+    root_task_info = _bibliographic_payload(root, state, round_id)
     payload = dict(root_task_info)
     payload["claims"] = claims
     payload["reply_round_id"] = round_id
@@ -375,6 +408,60 @@ def _build_payload(root: Path, state: dict[str, Any], round_id: str) -> tuple[di
     }, serialized
 
 
+def _bibliographic_payload(root: Path, state: dict[str, Any], round_id: str) -> dict[str, Any]:
+    """Read an exact selected case source when no root review was requested."""
+    if (root / "task_info.json").exists():
+        payload = _load_json(root / "task_info.json", "root task_info.json")
+        payload["bibliographic_source"] = {
+            "kind": "root_task_info", "path": "task_info.json",
+            "sha256": SECURITY.read_path(root / "task_info.json", "root task_info.json").digest,
+        }
+        return payload
+    round_state = state["reply_rounds"][round_id]
+    selected = round_state.get("selected_case_documents", {})
+    role = "original_publication" if isinstance(selected.get("original_publication"), dict) else "original_description"
+    pointer, path, digest, text = _selected_case_document_source(root, state, round_id, role)
+    # Validate the selected document's identity, immutable source and snapshots
+    # before treating its observed metadata as this case's bibliographic basis.
+    spec = importlib.util.spec_from_file_location("reply_task_info_basis_validator", ROOT / "scripts" / "validate_reply_round.py")
+    assert spec and spec.loader
+    validator = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(validator)
+    errors: list[str] = []
+    manifest, _hashes = validator.validate_manifest(root, round_id, round_state, errors)
+    if manifest is not None:
+        validator.validate_selected_case_documents(root, state, round_id, round_state, manifest, require_all=True, errors=errors)
+    if errors:
+        raise ValueError("Reply bibliographic source is invalid: " + "; ".join(errors))
+    def observed(pattern: str) -> str | None:
+        match = re.search(pattern, text, re.MULTILINE | re.IGNORECASE)
+        return match.group(1).strip() if match else None
+    publication = observed(r"(?:公[开告](?:[（(]公告[）)])?号|publication(?:_number| number))\s*[:：]?\s*([A-Z]{2}\d+[A-Z]\d?)\b")
+    title = observed(r"(?:发明名称|名称|patent_title|title)\s*[:：]\s*(.+)$")
+    def date_for(label: str) -> str | None:
+        value = observed(r"(?:" + label + r")\s*[:：]?\s*(\d{4}[-./]?\d{2}[-./]?\d{2})")
+        return BUILDER._valid_date(re.sub(r"[-./]", "", value)) if value else None
+    filing = date_for(r"申请日|filing_date|filing date")
+    public_date = date_for(r"公开日|公告日|publication_date|publication date")
+    priority = date_for(r"优先权日|priority_date|priority date")
+    cutoff = priority or filing
+    return {
+        "task_id": publication or round_state["application_number"],
+        "publication_number": publication, "patent_title": title,
+        "identity_kind": "publication_number" if publication else "application_number",
+        "abstract": "", "ipc_classifications": [], "applicant_type": "unknown",
+        "priority_dates": [priority] if priority else [], "filing_date": filing,
+        "publication_date": public_date, "prior_art_cutoff_date": cutoff,
+        "date_boundary_status": "confirmed" if cutoff else "blocked",
+        "target_fetch": {},
+        "bibliographic_source": {
+            "kind": "selected_case_document", "role": role,
+            "path": str(path.relative_to(root)), "sha256": digest,
+            **{key: pointer[key] for key in ("task_key", "attempt_id", "result_file", "result_sha256")},
+        },
+    }
+
+
 def build_reply_task_info(
     workspace_root: Path,
     notice_round: int | None = None,
@@ -395,13 +482,25 @@ def build_reply_task_info(
         round_state = rounds.get(round_id) if isinstance(rounds, dict) else None
         if not isinstance(round_state, dict):
             raise ValueError(f"reply round {round_id} is not registered")
-        if round_state.get("status") not in {"amendment_reviewed", "reply_prechecked", "awaiting_full_review"}:
+        if round_state.get("status") == "awaiting_full_review":
+            raise ValueError("awaiting_full_review requires a checked full-review handoff before building reply task_info")
+        if round_state.get("status") not in {"amendment_reviewed", "reply_prechecked"}:
             raise ValueError("reply task_info requires a reviewed amendment")
-        if _downstream_started(state, round_id):
+        if round_state.get("full_review_handoff") is not None:
+            spec = importlib.util.spec_from_file_location("reply_task_info_handoff", ROOT / "scripts/resume_reply_full_review.py")
+            assert spec and spec.loader
+            handoff = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(handoff)
+            errors = handoff.validate_frozen_handoff(root, round_state["full_review_handoff"])
+            if errors:
+                raise ValueError("invalid full-review handoff: " + "; ".join(errors))
+        if _downstream_started(state, round_id, root):
             raise ValueError("cannot build reply task_info after downstream reply work has started")
         payload, bindings, serialized = _build_payload(root, state, round_id)
         digest = hashlib.sha256(serialized).hexdigest()
         output_rel = f"reply_rounds/{round_id}/oa_{round_id[3:5]}_task_info.json"
+        if round_state.get("full_review_handoff") is not None:
+            output_rel = f"reply_rounds/{round_id}/full_review_task_info/{digest}.json"
         snapshot_rel = f".reply-snapshots/{digest}.json"
         info = {"payload": payload, "serialized": serialized, "digest": digest, "output_rel": output_rel, "snapshot_rel": snapshot_rel, **bindings}
         existing = {

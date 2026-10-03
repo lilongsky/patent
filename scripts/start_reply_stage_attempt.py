@@ -256,6 +256,19 @@ def _selected_root_review_inputs(root: Path, state: dict) -> list[str]:
         if isinstance(key, str) and isinstance(task, dict)
         and task.get("reply_round_id") is None and not key.startswith("reply-")
     } if isinstance(state.get("tasks"), dict) else {}
+    if state.get("contract_version") == 7:
+        # Root v7 evidence uses candidate identities rather than the legacy
+        # OA literature table.  Preflight validates that graph; retain its
+        # exact selected outputs as prior-review context with their hashes.
+        for key, task in root_state["tasks"].items():
+            if task.get("agent") not in {"feature", "compare", "judge"} or not task.get("selected_attempt"):
+                continue
+            relative = _selected_task_output(root, root_state, key)
+            attempt = _unique_attempt(task.get("attempts"), task["selected_attempt"], "selected root review")
+            if SECURITY.read_path(root / relative, "selected root review").digest != attempt.get("result_sha256"):
+                raise ValueError("selected root review result hash changed")
+            files.append(relative)
+        return list(dict.fromkeys(files))
     if not isinstance(state.get("documents"), dict) or not state["documents"]:
         if any(
             task.get("agent") in {"compare", "judge"} and task.get("selected_attempt") is not None
@@ -560,6 +573,15 @@ def stage_context(
         raise ValueError(f"{stage} start requires {expected_status} round")
 
     root = state_path.parent
+    full_review_handoff = round_state.get("full_review_handoff")
+    full_review_files: list[str] = []
+    if full_review_handoff is not None:
+        spec = importlib.util.spec_from_file_location("reply_stage_full_review", ROOT / "scripts" / "resume_reply_full_review.py")
+        assert spec and spec.loader
+        handoff = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(handoff)
+        _first_error(handoff.validate_frozen_handoff(root, full_review_handoff), "full-review handoff")
+        full_review_files = [item["copy_path"] for item in full_review_handoff["inputs"]]
     task_key = f"{stage}:oa_{notice_round:02d}"
     attempt_dir = f"attempts/{stage.replace('-', '_')}_oa_{notice_round:02d}/{attempt_id}"
     if stage == "reply-compare":
@@ -576,7 +598,7 @@ def stage_context(
         if round_state.get("selected_amendment_review"):
             raise ValueError("amendment-review is already selected")
         input_files = list(_selected_case_document_inputs(root, state, round_id, round_state))
-        prior_review_files = _selected_root_review_inputs(root, state)
+        prior_review_files = list(dict.fromkeys([*_selected_root_review_inputs(root, state), *full_review_files]))
         input_files.extend(prior_review_files)
         output_file = f"{attempt_dir}/result.json"
     elif stage in {"reply-review-precheck", "reply-review"}:
@@ -590,7 +612,7 @@ def stage_context(
             root, state, round_id, round_state
         )
         case_files = list(_selected_case_document_inputs(root, state, round_id, round_state))
-        root_review_files = _selected_root_review_inputs(root, state)
+        root_review_files = list(dict.fromkeys([*_selected_root_review_inputs(root, state), *full_review_files]))
         precheck_file: str | None = None
         recheck_files: list[str] = []
         if stage == "reply-review":
@@ -648,7 +670,16 @@ def stage_context(
         "input_files": input_files,
         "prior_review_files": prior_review_files,
         "evidence_doc_ids": evidence_doc_ids,
+        "reply_semantic_contract_version": 1,
     }
+    if full_review_handoff:
+        context["full_review_handoff"] = full_review_handoff
+    if stage == "reply":
+        errors: list[str] = []
+        judge = REPLY_VALIDATOR.validate_final_judge_consistency(root, state, round_id, round_state, review, errors)
+        _first_error(errors, "reply legal conclusion prerequisite")
+        if isinstance(judge, dict):
+            context["required_legal_conclusions"] = REPLY_VALIDATOR.derive_reply_legal_projection(judge)
     if doc_id is not None:
         context["doc_id"] = doc_id
     if recheck_route is not None:
@@ -664,6 +695,24 @@ def _restartable_task(task: object, context: dict, attempt_id: str) -> None:
         raise ValueError("existing stage task is invalid")
     if task.get("agent") != context["agent"] or task.get("reply_round_id") != context["round_id"]:
         raise ValueError("existing stage task identity is invalid")
+    handoff = context.get("full_review_handoff")
+    prior = handoff.get("prior_task_selections", {}).get(context["task_key"]) if isinstance(handoff, dict) else None
+    prior_id = prior.get("attempt_id") if isinstance(prior, dict) else None
+    if prior_id and task.get("selected_attempt") in {None, prior_id}:
+        prior_matches = [item for item in task.get("attempts", []) if item.get("attempt_id") == prior_id]
+        if len(prior_matches) != 1 or prior_matches[0].get("status") not in {"completed", "late_completed"}:
+            raise ValueError("full-review prior selection is not a completed attempt")
+        if any(prior_matches[0].get(field) != prior.get(field) for field in ("result_sha256", "output_file", "attempt_dir")):
+            raise ValueError("full-review prior selection binding changed")
+        for item in task.get("attempts", []):
+            status = item.get("status")
+            if status not in {"completed", "late_completed", "failed", "interrupted"}:
+                raise ValueError("full-review restart has active attempts")
+            if status in {"completed", "late_completed"} and item.get("attempt_id", "") > prior_id:
+                raise ValueError("full-review restart cannot replace a newer completed result")
+            if item.get("attempt_id") == attempt_id:
+                raise ValueError("attempt_id is duplicate")
+        return
     if task.get("selected_attempt") is not None or task.get("status") not in {"failed", "interrupted"}:
         raise ValueError("existing stage task is not restartable")
     attempts = task.get("attempts")
@@ -707,6 +756,7 @@ def start_attempt(
             "output_file": fresh["output_file"],
             "input_files": fresh["input_files"],
             "artifact_files": [],
+            "reply_semantic_contract_version": fresh["reply_semantic_contract_version"],
         }
         if fresh["delivery_file"] is not None:
             attempt["delivery_file"] = fresh["delivery_file"]
@@ -718,6 +768,7 @@ def start_attempt(
             "output_file": fresh["output_file"],
             "input_files": fresh["input_files"],
             "status": "running",
+            "reply_semantic_contract_version": fresh["reply_semantic_contract_version"],
         }
         task_token = json_pointer_token(fresh["task_key"])
         if task is None:
@@ -733,6 +784,8 @@ def start_attempt(
                 {"op": "add", "path": f"/tasks/{task_token}/attempts/-", "value": attempt},
                 {"op": "replace", "path": f"/tasks/{task_token}/status", "value": "running"},
             ]
+            if task.get("selected_attempt") is not None:
+                operations.append({"op": "replace", "path": f"/tasks/{task_token}/selected_attempt", "value": None})
         if any(item.get("task_key") == fresh["task_key"] for item in running):
             raise ValueError("stage task already has a running marker")
         operations.append({"op": "add", "path": "/running_tasks/-", "value": running_record})

@@ -14,6 +14,8 @@ Read `.agents/skills/patent-workflow/references/agent-contract-v7.md` before exe
 
 返回完整原始 Markdown 给 coordinator；coordinator 原样写入 `output_file`，你不能自行写文件。不要 JSON、代码围栏、Markdown 标题、表格、加粗（`**`/`__`）、脚注引用或脚注定义（`[^n]`），不要首页表格、Word 或 PDF。
 
+任务消息中的 `required_legal_conclusions` 来自 selected Judge 的逐项权利要求结论。逐句原样写入正文，放在相应说理之后；不得遗漏、改写或加入相反法律结论。正文其余内容仍只使用指定的 amendment-review 与 final reply-review。
+
 ## 正式正文语体
 
 最终 Markdown 必须脱离结构化 JSON、内部特征表、agent 日志和 workflow state 仍可独立阅读。把 `argument_summary` 与 `assessment` 仅作为事实、理由和结论的来源；先理解对应的申请人主张、权利要求依据、对比文件公开内容与判断逻辑，再改写成面向申请人的正式审查文书，不得把上游的内部工作语言原样拼入正文。

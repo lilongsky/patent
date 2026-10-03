@@ -36,6 +36,16 @@ class PrepareReportResultTest(unittest.TestCase):
             if marker.get("task_key") == "report" and marker.get("attempt_id") == attempt["attempt_id"]:
                 marker["input_files"] = attempt["input_files"]
 
+    def _render_frozen_semantics(self, draft, attempt_id="attempt_001"):
+        from scripts import report_semantics
+        state = json.loads((self.root / "workflow_state.json").read_text())
+        projection = next(item for item in state["tasks"]["report"]["attempts"] if item["attempt_id"] == attempt_id)["role_io"]["report_semantics"]
+        text = draft.read_text()
+        prefix = text.split("## 最终结论")[0]
+        if "## 逐项权利要求与全文证据" in prefix:
+            prefix = prefix.split("## 逐项权利要求与全文证据")[0]
+        draft.write_text(prefix.rstrip() + "\n\n" + report_semantics.evidence_markdown(projection) + "\n\n" + report_semantics.conclusion_markdown(projection) + "\n\n<!-- REPORT_END -->\n")
+
     def _make_running_v7_report(self):
         state_path = self.root / "workflow_state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -71,6 +81,7 @@ class PrepareReportResultTest(unittest.TestCase):
         (report_dir / "report.preflight.md").write_bytes(report_data)
         (report_dir / "report.preflight.json").write_bytes(manifest_data)
         state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self._render_frozen_semantics(report_dir / "report.preflight.md")
 
     def test_init_returns_bound_paths_and_preserves_existing_manifest(self):
         before = (self.root / "report.md").read_bytes()
@@ -147,6 +158,7 @@ class PrepareReportResultTest(unittest.TestCase):
         self.assertEqual(manifest["selected_judge"]["path"], new_judge["output_file"])
         self.assertEqual(manifest["judge_summary"]["novelty_conclusion"], judge["novelty_conclusion"])
         (self.root / receipt["draft_file"]).write_bytes(history["report.md"])
+        self._render_frozen_semantics(self.root / receipt["draft_file"], "attempt_002")
         self.assertTrue(RESULT.check(self.root, "report", "attempt_002")["valid"])
         RESULT.publish(self.root, "report", "attempt_002")
         for leaf, data in history.items():
@@ -196,6 +208,7 @@ class PrepareReportResultTest(unittest.TestCase):
             "目标特征：" + "、".join(suggestion["target_features"]), "中文检索式：", "```text", suggestion["query_zh"], "```",
             "英文检索式：", "```text", suggestion["query_en"], "```", "## 最终结论", "当前证据不足。", "<!-- REPORT_END -->", "",
         ]), encoding="utf-8")
+        self._render_frozen_semantics(draft)
         check = RESULT.check(self.root, "report", "attempt_001")
         self.assertTrue(check["valid"], check["errors"])
         self.assertEqual(staging.read_bytes(), complete_bytes)
@@ -249,6 +262,7 @@ class PrepareReportResultTest(unittest.TestCase):
         self.assertEqual(candidate_papers[0]["doi"], "10.1234/example")
         draft = self.root / receipt["draft_file"]
         draft.write_text("# 报告\n\n## 新颖性\n\n## 创造性\n\n## 检索\n\n### 论文全文获取失败清单\n\n|论文|状态|失败原因|\n|---|---|---|\n|Known paper|partial|Full text incomplete; attempts/fetch_paper_failed/attempt_001/result.json|\n|10.1234/missing|abandoned|user_declined_manual_fulltext|\n\n## 最终结论\n\n上述失败事实不构成可引证现有技术。\n\n<!-- REPORT_END -->\n", encoding="utf-8")
+        self._render_frozen_semantics(draft)
         checked = RESULT.check(self.root, "report", "attempt_001")
         self.assertTrue(checked["valid"], checked["errors"])
         published = RESULT.publish(self.root, "report", "attempt_001")

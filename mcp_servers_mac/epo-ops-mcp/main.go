@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	epo "github.com/patent-dev/epo-ops"
@@ -1705,6 +1707,7 @@ func validateCQL(query string) error {
 // ─── Tool handlers ────────────────────────────────────────────────────────────
 
 func publishSearchFailureEvidence(
+	ctx context.Context,
 	outputHandle *workspaceOutputHandle,
 	args SearchArgs,
 	query string,
@@ -1736,7 +1739,7 @@ func publishSearchFailureEvidence(
 		failure.ProviderCallsUsed = providerCallsUsed
 		failure.RetrievedThrough = &retrievedThrough
 	}
-	return outputHandle.publish(failure)
+	return publishSearchForRequest(ctx, outputHandle, failure)
 }
 
 func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw json.RawMessage) (string, error) {
@@ -1801,7 +1804,10 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 		// A v4 gap Search attempt must retain a typed provider/service failure
 		// artifact even when the MCP call itself returns an error.  The request
 		// metadata and hashes use the same sealed output path as a success.
-		if publishErr := publishSearchFailureEvidence(outputHandle, args, query, outputFile, windowMetadata, providerCallsUsed, retrievedThrough, err); publishErr != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return "", ctx.Err()
+		}
+		if publishErr := publishSearchFailureEvidence(ctx, outputHandle, args, query, outputFile, windowMetadata, providerCallsUsed, retrievedThrough, err); publishErr != nil {
 			return "", fmt.Errorf("search failed: %w; failure evidence write failed: %v", err, publishErr)
 		}
 		return "", fmt.Errorf("search failed: %w", err)
@@ -1818,7 +1824,7 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 		firstPage, err = parseSearchBiblioXMLFull(xmlData)
 		if err != nil {
 			parseErr := fmt.Errorf("invalid EPO search response: %w", err)
-			if publishErr := publishSearchFailureEvidence(outputHandle, args, query, outputFile, windowMetadata, providerCallsUsed, retrievedThrough, parseErr); publishErr != nil {
+			if publishErr := publishSearchFailureEvidence(ctx, outputHandle, args, query, outputFile, windowMetadata, providerCallsUsed, retrievedThrough, parseErr); publishErr != nil {
 				return "", fmt.Errorf("search failed: %w; failure evidence write failed: %v", parseErr, publishErr)
 			}
 			return "", fmt.Errorf("search failed: %w", parseErr)
@@ -1826,7 +1832,7 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 	}
 	if coverageErr := validateSearchPageCoverage(firstPage, args.StartPosition, firstRangeEnd, nil); coverageErr != nil {
 		parseErr := fmt.Errorf("invalid EPO search response: %w", coverageErr)
-		if publishErr := publishSearchFailureEvidence(outputHandle, args, query, outputFile, windowMetadata, providerCallsUsed, retrievedThrough, parseErr); publishErr != nil {
+		if publishErr := publishSearchFailureEvidence(ctx, outputHandle, args, query, outputFile, windowMetadata, providerCallsUsed, retrievedThrough, parseErr); publishErr != nil {
 			return "", fmt.Errorf("search failed: %w; failure evidence write failed: %v", parseErr, publishErr)
 		}
 		return "", fmt.Errorf("search failed: %w", parseErr)
@@ -1931,8 +1937,11 @@ func handleSearchPatents(ctx context.Context, client *publishedSearchClient, raw
 	}
 
 	if outputHandle != nil {
-		if err := outputHandle.publish(output); err != nil {
+		if err := publishSearchForRequest(ctx, outputHandle, output); err != nil {
 			return "", err
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
 		}
 		preview := items
 		if len(preview) > 3 {
@@ -2096,7 +2105,7 @@ func handleGetPatentAbstracts(ctx context.Context, client *publishedSearchClient
 		evidence.Results = append(evidence.Results, result)
 	}
 	evidence.CallReceipt = framedSHA256("epo-patent-abstracts-evidence-v1", mustJSON(evidence))
-	if err := outputHandle.publishJSON(evidence); err != nil {
+	if err := publishForRequest(ctx, func() error { return outputHandle.publishJSON(evidence) }, false); err != nil {
 		return "", err
 	}
 	summary, err := json.Marshal(map[string]interface{}{
@@ -2149,6 +2158,9 @@ func handleGetPatentFulltext(ctx context.Context, client *epo.Client, raw json.R
 		}
 	}
 
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	descData, descErr := client.GetDescription(ctx, "publication", "docdb", docdbRef)
 	if descErr == nil && descData != nil {
 		var sb strings.Builder
@@ -2163,6 +2175,9 @@ func handleGetPatentFulltext(ctx context.Context, client *epo.Client, raw json.R
 		}
 	}
 
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	if len(parts) == 0 {
 		return "", fmt.Errorf("no fulltext available for %s (claims: %v, description: %v)", args.DocID, claimsErr, descErr)
 	}
@@ -2330,6 +2345,146 @@ func writeResponse(w io.Writer, resp Response) {
 	fmt.Fprintf(w, "%s\n", b)
 }
 
+type executionKey struct{}
+
+type toolExecution struct {
+	mu                  sync.Mutex
+	cancel              context.CancelFunc
+	explicitlyCancelled bool
+}
+
+func publishForRequest(ctx context.Context, publish func() error, failure bool) error {
+	if execution, ok := ctx.Value(executionKey{}).(*toolExecution); ok {
+		execution.mu.Lock()
+		defer execution.mu.Unlock()
+		if execution.explicitlyCancelled {
+			return context.Canceled
+		}
+	}
+	if err := ctx.Err(); err != nil && !(failure && errors.Is(err, context.DeadlineExceeded)) {
+		return err
+	}
+	return publish()
+}
+
+func publishSearchForRequest(ctx context.Context, handle *workspaceOutputHandle, output SearchOutput) error {
+	return publishForRequest(ctx, func() error { return handle.publish(output) }, output.Status == "failed" || output.Status == "partial")
+}
+
+// The registered host budget is 60 seconds. Keep authentication, retries and
+// all ranges within 55 seconds, leaving time to return a typed failure receipt.
+func toolTimeout() time.Duration {
+	seconds, err := strconv.ParseFloat(os.Getenv("EPO_TOOL_TIMEOUT_SECONDS"), 64)
+	if err != nil || math.IsNaN(seconds) || seconds <= 0 || seconds > 55 {
+		seconds = 55
+	}
+	return time.Duration(seconds * float64(time.Second))
+}
+
+func serveMCP(input io.Reader, output io.Writer, budget time.Duration, handle func(context.Context, ToolCallParams) (string, error)) {
+	var outputMu, callsMu sync.Mutex
+	var pending sync.WaitGroup
+	calls := make(map[string]*toolExecution)
+	emit := func(response Response) {
+		outputMu.Lock()
+		defer outputMu.Unlock()
+		writeResponse(output, response)
+	}
+	requestKey := func(id interface{}) string { encoded, _ := json.Marshal(id); return string(encoded) }
+	scanner := bufio.NewScanner(input)
+	scanner.Buffer(make([]byte, 10*1024*1024), 10*1024*1024)
+	for scanner.Scan() {
+		var req Request
+		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
+			continue
+		}
+		if req.Method == "notifications/cancelled" {
+			var params struct {
+				RequestID interface{} `json:"requestId"`
+			}
+			if json.Unmarshal(req.Params, &params) == nil {
+				callsMu.Lock()
+				execution := calls[requestKey(params.RequestID)]
+				callsMu.Unlock()
+				if execution != nil {
+					execution.mu.Lock()
+					execution.explicitlyCancelled = true
+					execution.cancel()
+					execution.mu.Unlock()
+				}
+			}
+			continue
+		}
+		if req.ID == nil {
+			continue
+		}
+		resp := Response{JSONRPC: "2.0", ID: req.ID}
+		switch req.Method {
+		case "initialize":
+			resp.Result = map[string]interface{}{
+				"protocolVersion": "2024-11-05", "capabilities": map[string]interface{}{"tools": map[string]interface{}{}},
+				"serverInfo": map[string]interface{}{"name": "epo-ops-mcp", "version": "1.1.0"},
+			}
+		case "tools/list":
+			resp.Result = toolsListResult()
+		case "tools/call":
+			var params ToolCallParams
+			if err := json.Unmarshal(req.Params, &params); err != nil {
+				resp.Error = &RPCError{Code: -32602, Message: "invalid params"}
+				emit(resp)
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), budget)
+			execution := &toolExecution{cancel: cancel}
+			ctx = context.WithValue(ctx, executionKey{}, execution)
+			key := requestKey(req.ID)
+			callsMu.Lock()
+			if _, exists := calls[key]; exists {
+				callsMu.Unlock()
+				cancel()
+				resp.Error = &RPCError{Code: -32600, Message: "request id is already active"}
+				emit(resp)
+				continue
+			}
+			calls[key] = execution
+			callsMu.Unlock()
+			pending.Add(1)
+			go func(ctx context.Context, params ToolCallParams, resp Response, key string, execution *toolExecution) {
+				defer pending.Done()
+				defer func() { execution.cancel(); callsMu.Lock(); delete(calls, key); callsMu.Unlock() }()
+				text, callErr := handle(ctx, params)
+				execution.mu.Lock()
+				defer execution.mu.Unlock()
+				if execution.explicitlyCancelled || errors.Is(ctx.Err(), context.Canceled) {
+					return
+				}
+				if ctx.Err() != nil {
+					callErr = ctx.Err()
+				}
+				if callErr != nil {
+					resp.Result = ToolResult{Content: []ToolContent{{Type: "text", Text: callErr.Error()}}, IsError: true}
+				} else {
+					resp.Result = ToolResult{Content: []ToolContent{{Type: "text", Text: text}}}
+				}
+				emit(resp)
+			}(ctx, params, resp, key, execution)
+			continue
+		default:
+			resp.Error = &RPCError{Code: -32601, Message: "method not found"}
+		}
+		emit(resp)
+	}
+	callsMu.Lock()
+	for _, execution := range calls {
+		execution.mu.Lock()
+		execution.explicitlyCancelled = true
+		execution.cancel()
+		execution.mu.Unlock()
+	}
+	callsMu.Unlock()
+	pending.Wait()
+}
+
 func main() {
 	key := os.Getenv("EPO_CLIENT_KEY")
 	secret := os.Getenv("EPO_CLIENT_SECRET")
@@ -2346,80 +2501,18 @@ func main() {
 	}
 	searchClient := newPublishedSearchClient(key, secret)
 
-	ctx := context.Background()
-	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 10*1024*1024), 10*1024*1024)
-
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-
-		var req Request
-		if err := json.Unmarshal(line, &req); err != nil {
-			continue
-		}
-
-		// Notifications (no id) — skip
-		if req.ID == nil {
-			continue
-		}
-
-		var resp Response
-		resp.JSONRPC = "2.0"
-		resp.ID = req.ID
-
-		switch req.Method {
-		case "initialize":
-			resp.Result = map[string]interface{}{
-				"protocolVersion": "2024-11-05",
-				"capabilities":    map[string]interface{}{"tools": map[string]interface{}{}},
-				"serverInfo":      map[string]interface{}{"name": "epo-ops-mcp", "version": "1.1.0"},
-			}
-
-		case "tools/list":
-			resp.Result = toolsListResult()
-
-		case "tools/call":
-			var params ToolCallParams
-			if err := json.Unmarshal(req.Params, &params); err != nil {
-				resp.Error = &RPCError{Code: -32602, Message: "invalid params"}
-				writeResponse(os.Stdout, resp)
-				continue
-			}
-
-			var text string
-			var callErr error
-
-			switch params.Name {
-			case "search_patents":
-				text, callErr = handleSearchPatents(ctx, searchClient, params.Arguments)
-			case "get_patent_fulltext":
-				text, callErr = handleGetPatentFulltext(ctx, client, params.Arguments)
-			case "get_patent_abstracts":
-				text, callErr = handleGetPatentAbstracts(ctx, searchClient, params.Arguments)
-			case "get_usage_stats":
-				text, callErr = handleGetUsageStats(ctx, client, params.Arguments)
-			default:
-				callErr = fmt.Errorf("unknown tool: %s", params.Name)
-			}
-
-			if callErr != nil {
-				resp.Result = ToolResult{
-					Content: []ToolContent{{Type: "text", Text: callErr.Error()}},
-					IsError: true,
-				}
-			} else {
-				resp.Result = ToolResult{
-					Content: []ToolContent{{Type: "text", Text: text}},
-				}
-			}
-
+	serveMCP(os.Stdin, os.Stdout, toolTimeout(), func(ctx context.Context, params ToolCallParams) (string, error) {
+		switch params.Name {
+		case "search_patents":
+			return handleSearchPatents(ctx, searchClient, params.Arguments)
+		case "get_patent_fulltext":
+			return handleGetPatentFulltext(ctx, client, params.Arguments)
+		case "get_patent_abstracts":
+			return handleGetPatentAbstracts(ctx, searchClient, params.Arguments)
+		case "get_usage_stats":
+			return handleGetUsageStats(ctx, client, params.Arguments)
 		default:
-			resp.Error = &RPCError{Code: -32601, Message: "method not found"}
+			return "", fmt.Errorf("unknown tool: %s", params.Name)
 		}
-
-		writeResponse(os.Stdout, resp)
-	}
+	})
 }

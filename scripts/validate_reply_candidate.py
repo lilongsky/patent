@@ -69,12 +69,14 @@ RECHECK_COMPARE_FIELDS = RECHECK_COMMON_FIELDS | {
     "basis_id", "basis_ids", "evidence_by_basis", "evidence_files_by_basis",
 }
 RECHECK_JUDGE_FIELDS = RECHECK_COMMON_FIELDS | {
+    "oa_citations_file", "oa_citations_sha256",
     "task_id", "external_prior_art_sources", "claims_allowable", "rejection_type", "closest_prior_art_id",
     "secondary_prior_art_ids", "missing_features", "missing_features_evidence", "common_knowledge_evidence",
     "evidence_search_request", "not_citable_documents", "inventive_step_analysis", "technical_problem_solved",
     "office_action_reasoning", "feature_result_file", "feature_result_sha256", "compare_result_files",
     "compare_result_sha256s", "claim_projection", "precheck_file", "precheck_sha256", "basis_ids",
     "common_knowledge_basis_results",
+    "claim_results", "novelty_conclusion", "inventive_step_conclusion",
 }
 
 
@@ -1207,7 +1209,7 @@ def _validate_payload_shape(
         raise CandidateError(f"{result_path}: unknown payload fields: {', '.join(unknown)}")
 
 
-def _validate_reply_feature_payload(result_path: Path, result: dict[str, Any]) -> None:
+def _validate_reply_feature_payload(result_path: Path, result: dict[str, Any], task_info: dict[str, Any] | None = None) -> None:
     _validate_payload_shape(
         result_path,
         result,
@@ -1221,6 +1223,7 @@ def _validate_reply_feature_payload(result_path: Path, result: dict[str, Any]) -
         errors,
     )
     WORKFLOW.validate_feature_result(result_path, result, errors)
+    WORKFLOW.validate_claim_feature_semantics(result_path, result, task_info, errors)
     if errors:
         raise CandidateError(_sanitize_error(errors[0]))
 
@@ -1326,6 +1329,10 @@ def _validate_reply_judge_contract(
                     else:
                         recheck = round_state.get("selected_evidence_recheck")
                         compare_pointers = recheck.get("compares") if isinstance(recheck, dict) else None
+                        if not isinstance(compare_pointers, list):
+                            compare_pointers = [_selected_recheck_pointer(
+                                task_dir, state, f"reply-compare:oa_{notice_round:02d}:{doc_id}", reads=reads
+                            ) for doc_id in _recheck_doc_ids(task_dir, state, reads=reads)]
                         for pointer in compare_pointers if isinstance(compare_pointers, list) else []:
                             relative = pointer.get("result_file") if isinstance(pointer, dict) else None
                             expected = pointer.get("result_sha256") if isinstance(pointer, dict) else None
@@ -1399,7 +1406,8 @@ def _validate_reply_recheck_payload(
         raise CandidateError(_sanitize_error(metadata_errors[0]))
     kind = context["recheck_kind"]
     if kind == "feature":
-        _validate_reply_feature_payload(result_path, result)
+        task_info = _load_json(task_info_path, "reply claims task info", reads=reads)
+        _validate_reply_feature_payload(result_path, result, task_info)
         return
 
     if kind == "compare":
@@ -1443,7 +1451,16 @@ def _validate_reply_recheck_payload(
         feature_result = feature.get("result") if isinstance(feature, dict) else None
         if not isinstance(feature_result, dict):
             feature_result = _load_json(feature_path, "selected recheck feature result", reads=reads)
-        VALIDATOR.validate_feature_matrix(feature_result, result.get("feature_matrix"), result_path, errors)
+        fulltext_text = None
+        if isinstance(fetched, dict):
+            fulltext_path = _resolve(task_dir, fetched.get("file"), "selected Fetch fulltext")
+            fulltext_read, _ = _read_file(fulltext_path, "selected Fetch fulltext", reads=reads)
+            VALIDATOR.require(fulltext_read.digest == fetched.get("sha256"), f"{result_path}: selected Fetch fulltext changed bytes", errors)
+            try:
+                fulltext_text = fulltext_read.data.decode("utf-8")
+            except UnicodeError:
+                errors.append(f"{result_path}: selected Fetch fulltext must be UTF-8")
+        WORKFLOW.validate_compare_feature_evidence(result_path, feature_result, result.get("feature_matrix"), fulltext_text, errors)
         if errors:
             raise CandidateError(_sanitize_error(errors[0]))
         return
@@ -1455,6 +1472,7 @@ def _validate_reply_recheck_payload(
     if route == "reuse_feature_compare_rerun_judge":
         required.add("claim_projection")
     required |= {"precheck_file", "precheck_sha256", "basis_ids", "common_knowledge_basis_results"}
+    required |= VALIDATOR.REPLY_LEGAL_FIELDS
     _validate_payload_shape(result_path, result, required, RECHECK_JUDGE_FIELDS)
     errors: list[str] = []
     VALIDATOR.require(isinstance(result.get("compare_result_files"), list) and bool(result["compare_result_files"]), f"{result_path}: compare_result_files must be a non-empty array", errors)
@@ -1522,6 +1540,10 @@ def _validate_reply_recheck_payload(
             {"result_file": str(path.relative_to(task_dir)), "result_sha256": result_hash}
             for _compare, path, result_hash in root_compares
         ]
+        if feature_path is not None:
+            root_feature = _load_json(feature_path, "judge-only selected root Feature", reads=reads)
+            with _validator_read_overrides({"file_reads": reads} if reads is not None else {}):
+                VALIDATOR.validate_judge_only_reused_semantics(task_dir, state, root_feature, feature_path, root_compares, errors)
     VALIDATOR.require(result.get("feature_result_file") == feature.get("result_file"), f"{result_path}: feature_result_file mismatch", errors)
     VALIDATOR.require(result.get("feature_result_sha256") == feature.get("result_sha256"), f"{result_path}: feature_result_sha256 mismatch", errors)
     expected_files = [item.get("result_file") for item in compare_pointers]

@@ -7,12 +7,14 @@ compatibility.  The configured LM Studio model is PaddleOCR-VL by default.
 
 import asyncio
 import base64
+import contextlib
 import io
 import json
 import os
 import pathlib
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import time
@@ -23,6 +25,7 @@ from typing import Optional
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from mcp_workspace import atomic_write_text, workspace_file
+from mcp_ocr_lifecycle import ModelLease, RequestDeadline, UnconfirmedLoadError, serve, worker_main
 
 BASE_URL = os.environ.get("LMSTUDIO_OCR_BASE_URL", "http://127.0.0.1:1234/v1").rstrip("/")
 DEFAULT_MODEL_KEY = "paddleocr-vl-1.6-mlx"
@@ -175,7 +178,62 @@ def _management_url(path: str) -> str:
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, f"/api/v1/{path}", "", ""))
 
 
-def _management_request(path: str, payload: Optional[dict] = None) -> dict:
+async def _bounded_management_request(url: str, payload, deadline) -> dict:
+    """Close the actual HTTP operation at one absolute budget, including body."""
+    parsed = urllib.parse.urlsplit(url)
+    secure = parsed.scheme == "https"
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("invalid LM Studio management endpoint")
+    reader, writer = await asyncio.open_connection(
+        parsed.hostname, parsed.port or (443 if secure else 80),
+        ssl=ssl.create_default_context() if secure else None,
+    )
+    try:
+        data = json.dumps(payload).encode() if payload is not None else b""
+        method = "POST" if payload is not None else "GET"
+        target = urllib.parse.urlunsplit(("", "", parsed.path, parsed.query, "")) or "/"
+        headers = f"{method} {target} HTTP/1.1\r\nHost: {parsed.netloc}\r\nConnection: close\r\n"
+        if payload is not None:
+            headers += f"Content-Type: application/json\r\nContent-Length: {len(data)}\r\n"
+        writer.write((headers + "\r\n").encode() + data)
+        await writer.drain()
+        header = await reader.readuntil(b"\r\n\r\n")
+        lines = header.decode("iso-8859-1").split("\r\n")
+        status = int(lines[0].split()[1])
+        fields = {name.strip().lower(): value.strip() for name, value in
+                  (line.split(":", 1) for line in lines[1:] if ":" in line)}
+        if not 200 <= status < 300:
+            raise RuntimeError(f"LM Studio management HTTP {status}")
+        if fields.get("transfer-encoding", "").lower() == "chunked":
+            chunks = []
+            while size := int((await reader.readline()).split(b";", 1)[0], 16):
+                chunks.append(await reader.readexactly(size))
+                if await reader.readexactly(2) != b"\r\n":
+                    raise RuntimeError("invalid LM Studio chunk framing")
+            body = b"".join(chunks)
+        elif "content-length" in fields:
+            body = await reader.readexactly(int(fields["content-length"]))
+        else:
+            body = await reader.read()
+        deadline.check()
+        return json.loads(body)
+    finally:
+        writer.close()
+        with contextlib.suppress(OSError, asyncio.TimeoutError):
+            await asyncio.wait_for(writer.wait_closed(), timeout=0.05)
+
+
+def _management_request(path: str, payload: Optional[dict] = None, *, deadline=None) -> dict:
+    if deadline is not None:
+        async def bounded():
+            return await asyncio.wait_for(
+                _bounded_management_request(_management_url(path), payload, deadline),
+                timeout=min(TIMEOUT, deadline.remaining()),
+            )
+        try:
+            return asyncio.run(bounded())
+        except TimeoutError as exc:
+            raise TimeoutError("OCR request timed out during model management") from exc
     request = urllib.request.Request(
         _management_url(path),
         data=json.dumps(payload).encode("utf-8") if payload is not None else None,
@@ -197,27 +255,61 @@ def _loaded_instance_id() -> Optional[str]:
     return None
 
 
-def _ensure_backend() -> tuple[str, bool]:
-    """Return ``(instance_id, owns_instance)`` for the configured OCR model."""
-    _ensure_server()
-    instance_id = _loaded_instance_id()
-    if instance_id:
-        return instance_id, False
-    loaded = _management_request(
-        "models/load",
-        {
-            "model": MODEL_KEY,
-            "context_length": CONTEXT_LENGTH,
-            "parallel": 1,
-        },
-    )
+def _loaded_instance_ids(deadline) -> list[str]:
+    models = _management_request("models", deadline=deadline).get("models")
+    if not isinstance(models, list):
+        raise RuntimeError("LM Studio model inventory is not verifiable")
+    for model in models:
+        if model.get("key") == MODEL_KEY:
+            instances = model.get("loaded_instances")
+            if not isinstance(instances, list) or any(not isinstance(item.get("id"), str) or
+                                                     not item["id"] for item in instances):
+                raise RuntimeError("LM Studio instance inventory is not verifiable")
+            return list({item["id"] for item in instances})
+    raise RuntimeError("LM Studio configured model is absent from inventory")
+
+
+def _load_backend(*, deadline=None) -> str:
+    arguments = ("models/load", {"model": MODEL_KEY, "context_length": CONTEXT_LENGTH, "parallel": 1})
+    loaded = (_management_request(*arguments, deadline=deadline) if deadline is not None
+              else _management_request(*arguments))
     instance_id = loaded.get("instance_id")
     if not isinstance(instance_id, str) or not instance_id.strip():
         raise RuntimeError("LM Studio did not return an OCR model instance id")
+    return instance_id
+
+
+def _ensure_backend(*, lease=None) -> tuple[str, bool]:
+    """Return ``(instance_id, owns_instance)`` for the configured OCR model."""
+    _ensure_server()
+    deadline = lease.deadline if lease is not None else None
+    instances = _loaded_instance_ids(deadline) if lease is not None else None
+    instance_id = instances[0] if instances else _loaded_instance_id() if lease is None else None
+    if instances and lease.marker.exists():
+        managed = json.loads(lease.marker.read_text()).get("instance_id")
+        if managed in instances:
+            instance_id = managed
+    if instance_id:
+        return instance_id, False
+    if lease is not None and lease.pending.exists():
+        # Empty inventory cannot prove that an accepted asynchronous LOAD
+        # will never finish. Do not submit a duplicate or guess ownership.
+        raise UnconfirmedLoadError("unconfirmed LOAD has no verified existing OCR instance to borrow")
+    instance_id = lease.request_load(instances) if lease is not None else _load_backend()
+    if lease is not None:
+        lease.loaded(instance_id)
     return instance_id, True
 
 
-def _unload_backend(instance_id: str) -> None:
+def _unload_backend(instance_id: str, *, deadline=None) -> None:
+    if deadline is not None:
+        # A previously submitted unload may already have completed remotely.
+        # Reconcile its exact instance before retrying; never unload a model key.
+        if instance_id not in _loaded_instance_ids(deadline):
+            return
+        _management_request("models/unload", {"instance_id": instance_id}, deadline=deadline)
+        deadline.check()
+        return
     try:
         _management_request("models/unload", {"instance_id": instance_id})
     except (json.JSONDecodeError, OSError, urllib.error.URLError) as exc:
@@ -335,14 +427,13 @@ def _lmstudio_ocr(
         if output_file
         else None
     )
-    backend = _ensure_backend()
-    # Accept the historical string return shape for embedders that monkey-patch
-    # this internal helper; the real implementation always returns a lease tuple.
-    if isinstance(backend, tuple):
-        instance_id, owns_instance = backend
-    else:
-        instance_id, owns_instance = backend, True
-    try:
+    def ensure():
+        backend = _ensure_backend(lease=lease)
+        return backend if isinstance(backend, tuple) else (backend, True)
+
+    lease = ModelLease(BASE_URL, MODEL_KEY, ensure, _unload_backend,
+                       deadline=RequestDeadline.from_worker_environment(), inventory=_loaded_instance_ids)
+    with lease:
         parts = []
         for image in _iter_page_images(path, file_type):
             parts.append(_chat_completion(image))
@@ -360,9 +451,6 @@ def _lmstudio_ocr(
                 ensure_ascii=False,
             )
         return markdown
-    finally:
-        if owns_instance:
-            _unload_backend(instance_id)
 
 
 TOOLS = [
@@ -459,28 +547,11 @@ async def _handle(request: dict) -> Optional[dict]:
 
 
 async def _main() -> None:
-    loop = asyncio.get_event_loop()
-    reader = asyncio.StreamReader()
-    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
-    while line := await reader.readline():
-        request_id = None
-        try:
-            request = json.loads(line)
-            request_id = request.get("id")
-            response = await _handle(request)
-            if response is not None:
-                sys.stdout.write(json.dumps(response) + "\n")
-                sys.stdout.flush()
-        except json.JSONDecodeError:
-            continue
-        except Exception as exc:
-            sys.stdout.write(json.dumps({
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "error": {"code": -32603, "message": str(exc)},
-            }) + "\n")
-            sys.stdout.flush()
+    await serve(_handle, __file__, _workspace_path, prefix=".deepseek-ocr-",
+                timeout=float(os.environ.get("LMSTUDIO_OCR_DOCUMENT_TIMEOUT", "1150")),
+                lease_factory=lambda deadline: ModelLease(BASE_URL, MODEL_KEY, None, _unload_backend,
+                                                          deadline=deadline, load=_load_backend))
 
 
 if __name__ == "__main__":
-    asyncio.run(_main())
+    asyncio.run(worker_main(_handle) if "--ocr-worker" in sys.argv else _main())

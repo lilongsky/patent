@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.reply_test_helpers import ensure_selection_snapshots, rebuild_selection_binding
+from tests.reply_test_helpers import ensure_selection_snapshots, rebuild_selection_binding, claim_features, comparison_rows, judge_legal_conclusions
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,10 +48,7 @@ def make_judge_only_fixture(matrix):
             (fixture.root / "reply_rounds/oa_03_reply/oa_03_task_info.json").read_bytes()
         ).hexdigest(),
         "claims_sha256": VALIDATOR.sha256_json(fixture.claims),
-        "atomic_features": [
-            {"id": "F1", "source_claim": 1, "translation_variants_en": ["device", "apparatus"]},
-            {"id": "F2", "source_claim": 2, "translation_variants_en": ["sensor", "detector"]},
-        ],
+        "atomic_features": claim_features(fixture.claims, split_first=True),
     }), encoding="utf-8")
     fixture.state["tasks"]["feature"] = {
         "agent": "feature", "selected_attempt": "attempt_001", "attempts": [{
@@ -63,7 +60,8 @@ def make_judge_only_fixture(matrix):
 
     root_compare = fixture.root / "attempts/compare_D1_oa_03/attempt_001/result.json"
     compare = json.loads(root_compare.read_text(encoding="utf-8"))
-    compare["feature_matrix"] = matrix
+    baseline_rows = {row["feature_id"]: row for row in comparison_rows(claim_features(fixture.claims, split_first=True), full=True)}
+    compare["feature_matrix"] = [{**baseline_rows.get(row.get("feature_id"), {}), **row} if isinstance(row, dict) else row for row in matrix]
     root_compare.write_text(json.dumps(compare), encoding="utf-8")
 
     amendment = json.loads(amendment_path.read_text(encoding="utf-8"))
@@ -182,17 +180,11 @@ def make_full_recheck_fixture(*, materialize_root_snapshots=True):
     amendment_path, _task_info, feature_path, compare_path, judge_path = fixture.enable_material_recheck()
     root = fixture.root
     feature = json.loads(feature_path.read_text(encoding="utf-8"))
-    feature["atomic_features"] = [
-        {"id": "F1", "translation_variants_en": ["device", "apparatus"]},
-        {"id": "F2", "translation_variants_en": ["sensor", "detector"]},
-    ]
+    feature["atomic_features"] = claim_features(fixture.claims, split_first=True)
     feature_path.write_text(json.dumps(feature), encoding="utf-8")
     compare = json.loads(compare_path.read_text(encoding="utf-8"))
     compare["feature_result_sha256"] = hashlib.sha256(feature_path.read_bytes()).hexdigest()
-    compare["feature_matrix"] = [
-        {"feature_id": "F1", "match_status": "missing"},
-        {"feature_id": "F2", "match_status": "missing"},
-    ]
+    compare["feature_matrix"] = comparison_rows(feature["atomic_features"])
     compare_path.write_text(json.dumps(compare), encoding="utf-8")
     judge = json.loads(judge_path.read_text(encoding="utf-8"))
     judge["feature_result_sha256"] = hashlib.sha256(feature_path.read_bytes()).hexdigest()
@@ -209,10 +201,7 @@ def make_full_recheck_fixture(*, materialize_root_snapshots=True):
             (root / "reply_rounds/oa_03_reply/oa_03_task_info.json").read_bytes()
         ).hexdigest(),
         "claims_sha256": VALIDATOR.sha256_json(fixture.claims),
-        "atomic_features": [
-            {"id": "F1", "source_claim": 1, "translation_variants_en": ["device", "apparatus"]},
-            {"id": "F2", "source_claim": 2, "translation_variants_en": ["sensor", "detector"]},
-        ],
+        "atomic_features": claim_features(fixture.claims, split_first=True),
     }), encoding="utf-8")
     fixture.state["tasks"]["feature"] = {
         "agent": "feature", "selected_attempt": "attempt_001", "attempts": [{
@@ -222,6 +211,10 @@ def make_full_recheck_fixture(*, materialize_root_snapshots=True):
         }],
     }
 
+    root_compare_path = root / "attempts/compare_D1_oa_03/attempt_001/result.json"
+    root_compare_value = json.loads(root_compare_path.read_text(encoding="utf-8"))
+    root_compare_value["feature_matrix"] = comparison_rows(claim_features(fixture.claims, split_first=True), full=True)
+    root_compare_path.write_text(json.dumps(root_compare_value), encoding="utf-8")
     round_state = fixture.state["reply_rounds"][fixture.round_id]
     round_state.pop("selected_evidence_recheck", None)
     round_state.pop("selected_reply_review", None)
@@ -644,6 +637,10 @@ class CandidateGateTest(unittest.TestCase):
         return snapshot
 
     def _add_reply_review_task(self, outcome):
+        judge_path = self.root / "attempts/judge/attempt_001/result.json"
+        judge_path.parent.mkdir(parents=True, exist_ok=True)
+        judge_path.write_text(json.dumps({**judge_legal_conclusions(self.claims, allowable=outcome == "overcome"), "task_key": "judge", "attempt_id": "attempt_001"}), encoding="utf-8")
+        self.state["tasks"]["judge"] = {"agent": "judge", "selected_attempt": "attempt_001", "attempts": [{"attempt_id": "attempt_001", "status": "completed", "attempt_dir": str(judge_path.parent.relative_to(self.root)), "output_file": str(judge_path.relative_to(self.root))}]}
         self._add_reply_precheck_task()
         amendment_path = self._json_path("amendment_review")
         review_path = self._json_path("reply_review")
@@ -1136,10 +1133,10 @@ class CandidateGateTest(unittest.TestCase):
             root_feature.write_text(json.dumps({
                 "retrieval_contract_version": 2,
                 "task_key": "feature", "attempt_id": "attempt_001",
-                "atomic_features": [
-                    {"id": "F1", "source_claim": 1, "translation_variants_en": ["one", "two"]},
-                    {"id": "F2", "source_claim": 2, "translation_variants_en": ["three", "four"]},
-                ],
+                "task_info_file": str(_task_info.relative_to(fixture.root)),
+                "task_info_sha256": hashlib.sha256(_task_info.read_bytes()).hexdigest(),
+                "claims_sha256": VALIDATOR.sha256_json(fixture.claims),
+                "atomic_features": claim_features(fixture.claims, split_first=True),
             }), encoding="utf-8")
             fixture.state["tasks"]["feature"] = {
                 "agent": "feature", "selected_attempt": "attempt_001", "attempts": [{
@@ -1150,10 +1147,7 @@ class CandidateGateTest(unittest.TestCase):
             }
             root_compare = fixture.root / "attempts/compare_D1_oa_03/attempt_001/result.json"
             compare = json.loads(root_compare.read_text(encoding="utf-8"))
-            compare["feature_matrix"] = [
-                {"feature_id": "F1", "match_status": "full"},
-                {"feature_id": "F2", "match_status": "full"},
-            ]
+            compare["feature_matrix"] = comparison_rows(claim_features(fixture.claims, split_first=True), full=True)
             root_compare.write_text(json.dumps(compare), encoding="utf-8")
             root_judge = fixture.root / "attempts/judge_oa_03/attempt_001/result.json"
             root_judge.parent.mkdir(parents=True, exist_ok=True)
@@ -1173,16 +1167,13 @@ class CandidateGateTest(unittest.TestCase):
             amendment.update({
                 "schema_version": 3,
                 "amendment_changes": [{
-                    "claim_number": 1, "kinds": ["add"],
+                    "claim_number": 1, "kinds": ["text_only"],
                     "summary": "combine existing limitation", "basis_locations": ["original_claims: claim 1"],
                 }],
-                "claim_change_type": "exact_recomposition",
-                "claim_projection": [{
-                    "new_claim_number": 1, "source_claim_numbers": [1, 2],
-                    "reused_feature_ids": ["F1", "F2"],
-                    "new_or_changed_feature_exists": False, "relationship_changed": False,
-                }],
-                "feature_reusable": True, "compare_reusable": True, "judge_recheck_required": True,
+                "claim_change_type": "unchanged", "claim_projection": [],
+                "feature_reusable": True, "compare_reusable": True, "judge_recheck_required": False,
+                "materiality": {"status": "not_material", "reasons": ["unchanged claim limitations"], "requires_existing_evidence_recheck": False},
+                "gate": {"status": "proceed", "reason": "existing argument needs judge recheck"},
             })
             amendment["article_33"]["reasons"] = ["修改未引入原申请以外的技术信息。"]
             amendment["clarity_support"].update({
@@ -1217,7 +1208,7 @@ class CandidateGateTest(unittest.TestCase):
                 "points": [{
                     "point_id": 1, "basis_id": "ck-1", "challenge_status": "none",
                     "used_in_prior_office_action": True, "argument_summary": "申请人主张", "claim_basis": "explicit",
-                    "argument_merit": "unsupported", "outcome_impact": "none", "chain_coverage": "covered",
+                    "argument_merit": "needs_recheck", "outcome_impact": "may_change", "chain_coverage": "covered",
                 }],
                 "route": "reuse_feature_compare_rerun_judge", "uses_new_prior_art": False,
                 "automatic_search": False,
@@ -1993,10 +1984,7 @@ class CandidateGateTest(unittest.TestCase):
             amendment_path, _task_info, feature_path, compare_path, judge_path = fixture.enable_material_recheck()
             root = fixture.root
             feature = json.loads(feature_path.read_text(encoding="utf-8"))
-            feature["atomic_features"] = [
-                {"id": "F1", "translation_variants_en": ["device", "apparatus"]},
-                {"id": "F2", "translation_variants_en": ["sensor", "detector"]},
-            ]
+            feature["atomic_features"] = claim_features(fixture.claims, split_first=True)
             feature_path.write_text(json.dumps(feature), encoding="utf-8")
             compare = json.loads(compare_path.read_text(encoding="utf-8"))
             compare["feature_result_sha256"] = hashlib.sha256(feature_path.read_bytes()).hexdigest()
@@ -2109,10 +2097,7 @@ class CandidateGateTest(unittest.TestCase):
                         self.assertNotEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
                         self.assertIn("feature_matrix", rejected.stdout)
                         self.assertEqual(state_path.read_bytes(), invalid_before)
-                    compare["feature_matrix"] = [
-                        {"feature_id": "F1", "match_status": "missing"},
-                        {"feature_id": "F2", "match_status": "missing"},
-                    ]
+                    compare["feature_matrix"] = comparison_rows(feature["atomic_features"])
                     compare_path.write_text(json.dumps(compare), encoding="utf-8")
                     judge = json.loads(judge_path.read_text(encoding="utf-8"))
                     judge["compare_result_sha256s"] = [hashlib.sha256(compare_path.read_bytes()).hexdigest()]

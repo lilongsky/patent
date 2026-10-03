@@ -5,6 +5,51 @@ from __future__ import annotations
 from pathlib import Path
 
 
+def claim_features(claims: list[dict], *, split_first: bool = False) -> list[dict]:
+    features = [{
+        "id": f"F{index}", "source_claim": claim["claim_number"],
+        "source_claim_type": claim["type"], "source_claim_category": claim["category"],
+        "claim_quote": claim["text"], "claim_anchor": {"start": 0, "end": len(claim["text"])},
+        "feature_cn": claim["text"], "feature_en": "device", "feature_native_en": "device",
+        "synonyms_cn": [], "key_terms_cn": [], "synonyms_en": ["apparatus"],
+        "translation_variants_en": ["device", "apparatus"], "key_terms_en": ["device"],
+        "is_essential": True, "retrieval_priority": 1, "retrieval_reason": "Exact selected claim limitation",
+    } for index, claim in enumerate(claims, 1)]
+    if split_first and features:
+        first = features[0]
+        text = first["claim_quote"]
+        boundary = max(1, len(text) // 2)
+        left, right = dict(first), dict(first)
+        left.update(claim_quote=text[:boundary], claim_anchor={"start": 0, "end": boundary}, feature_cn=text[:boundary])
+        right.update(claim_quote=text[boundary:], claim_anchor={"start": boundary, "end": len(text)}, feature_cn=text[boundary:])
+        features[:1] = [left, right]
+        for index, feature in enumerate(features, 1):
+            feature["id"] = f"F{index}"
+    return features
+
+
+def comparison_rows(features: list[dict], *, full: bool = False) -> list[dict]:
+    return [{
+        "feature_id": item["id"], "feature_text": item["claim_quote"],
+        "match_status": "full" if full else "missing", "evidence_type": "direct_quote" if full else "none",
+        "evidence_quote": item["claim_quote"] if full else "", "disclosure_location": "Prior art claims" if full else "",
+        "reason": "The selected original passage discloses this limitation." if full else "No passage in the selected full text discloses this limitation.",
+    } for item in features]
+
+
+def judge_legal_conclusions(claims: list[dict], *, allowable: bool | None = False, doc_ids: list[str] | None = None) -> dict:
+    rejection = "none" if allowable is True else "inventive_step" if allowable is False else None
+    return {
+        "claims_allowable": allowable, "rejection_type": rejection,
+        "novelty_conclusion": "The selected comparisons define the novelty assessment for each current claim.",
+        "inventive_step_conclusion": "The existing evidence and reviewed prior common-knowledge basis define the inventive-step assessment.",
+        "office_action_reasoning": "The selected evidence supports the stated per-claim legal findings.",
+        "claim_results": [{"claim_number": claim["claim_number"], "claims_allowable": allowable,
+            "rejection_type": rejection, "missing_features": [], "compare_doc_ids": doc_ids or ["D1"]}
+            for claim in claims],
+    }
+
+
 _POINTER_FIELDS = (
     "selected_amendment_review",
     "selected_reply_precheck",

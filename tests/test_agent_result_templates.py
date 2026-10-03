@@ -237,7 +237,7 @@ class ResultTemplateCatalogTests(unittest.TestCase):
         reply_only = json.loads((TEMPLATE_DIR / "reply-judge-judge-only.json").read_text(encoding="utf-8"))
         self.assertEqual(reply_feature["retrieval_contract_version"], 2)
         self.assertIn("claim_quote", reply_feature["atomic_features"][0])
-        self.assertEqual(set(reply_compare["feature_matrix"][0]), {"feature_id", "match_status"})
+        self.assertEqual(set(reply_compare["feature_matrix"][0]), {"feature_id", "feature_text", "match_status", "evidence_type", "evidence_quote", "disclosure_location", "reason", "evidence_ref_feature_id"})
         self.assertNotIn("claim_projection", reply_full)
         self.assertEqual(set(reply_only["claim_projection"][0]), {"new_claim_number", "source_claim_numbers", "reused_feature_ids", "new_or_changed_feature_exists", "relationship_changed"})
         for payload in (reply_full, reply_only):

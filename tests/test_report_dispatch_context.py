@@ -76,7 +76,7 @@ class ReportDispatchContextTests(unittest.TestCase):
         candidate_fulltext_hash = hashlib.sha256(candidate_fulltext).hexdigest()
 
         task_keys = {
-            "feature": ("feature", {"feature_scope": "claim_only"}),
+            "feature": ("feature", {"feature_scope": "claim_only", "atomic_features": [{"id": "F1", "claim_quote": "target claim"}], "claim_feature_sets": [{"claim_number": 1, "necessary_feature_ids": ["F1"]}]}),
             "target_patent": ("fetch", {"mode": "target_patent"}),
             "search:round_001": ("search", {"round_id": "round_001"}),
             "screen:round_001": ("screen", {"round_id": "round_001"}),
@@ -86,6 +86,7 @@ class ReportDispatchContextTests(unittest.TestCase):
                 "candidate_id": "cand1", "doc_id": "CN123456A", "doc_type": "patent",
                 "source": "user_material", "purpose": "novelty_search",
                 "selected_fulltext_file": candidate_file, "selected_fulltext_sha256": candidate_fulltext_hash,
+                "feature_matrix": [{"feature_id": "F1", "match_status": "missing", "evidence_quote": "", "disclosure_location": "No matching source passage", "evidence_type": "none"}],
             }),
             "judge": ("judge", {"legal_conclusion_ready": False}),
             "fetch_candidate_cand1": ("fetch", {

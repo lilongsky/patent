@@ -154,3 +154,19 @@ coordinator 读取 `workflow_state.json` 并生成 `report.json`。`report` agen
 - 边界案例标注风险等级和可能 OA 路径。
 - `claims_allowable=false` 时写明建议驳回的权利要求、驳回理由和可引用证据组合。
 - `claims_allowable=true` 时说明为什么单篇文献不破坏新颖性，以及为什么 D1+D2/公知常识仍不能破坏创造性。
+
+## 新 Report 的冻结正文门禁
+
+新登记 Report 的 `role_io.report_semantics` 从选定 Feature、Judge 和各 Compare 的原始结果及 path/hash 派生，不授权 Report 重新作法律判断。coordinator 把同一对象写入 manifest，并把该对象作为显式任务输入交给 Report。
+
+正文必须有且只有一个 `## 逐项权利要求与全文证据` 区，逐 claim 展示所有自身和继承的必要 F、权利要求原文、每个选定 Compare 来源及 SHA-256、公开程度、全文引文、原文位置和引用特征。这个可读表由 `report_semantics.evidence_markdown(payload)` 定义；不得遗漏一个 claim/F 或替换来源、引文及公开程度。正文仍由 Report 撰写，其余解释章节保留事实与法律逻辑。
+
+唯一 `## 最终结论` 区按 `report_semantics.conclusion_markdown(payload)` 呈现案件是否建议授权、驳回类型、新颖性、创造性以及各 claim 的法律结论，不得添加相反结论或改写该区的字段；案件结论、驳回类型、新颖性结论和创造性结论的权威标签只能由该区提供，其他当前正文不能重复。该区按冻结 Judge 原文精确核对，即使当前 Judge 的结论讨论“先前 OA”，也仍是当前冻结结论，不能按历史引用过滤或为通过门禁改写 Judge。校验正文及 manifest 时以实际 Report 文件绑定其登记 attempt；缺字段、移用其他 attempt 的 manifest、删身份字段均不能选入兼容路径。
+
+冻结证据区和最终结论区必须出现在可见 Markdown 正文；HTML 注释、隐藏 HTML 或代码示例不能代替这些区。普通审查正文中的当前授权、驳回、新颖性和创造性命题也必须与同次冻结 Judge 的案件及逐 claim 结论一致，包括“符合授权条件”“应予驳回”“欠缺创造性”等通常表达。Judge 尚无确定结论时，Report 不能自行补出确定法律判断。
+
+并列法律谓词各自绑定其权利要求范围、极性与来源，逗号、顿号、“而”“且”或连续出现的下一显式 claim 主体均不能隐藏第二个判断；“权利要求1、2”编号列表、“权利要求1至3”区间和多个主体共同使用一个谓词仍保持共同范围。真正在法律谓词上的“可能”、条件或风险仍表示不确定；句尾“申请人可能提出复审请求”等另一行为的不确定性，不会取消前文已经作出的确定法律判断。
+
+明确标为先前 OA、历史审查意见或申请人意见的引用允许呈现相反观点；这类来源自己的“案件结论”等标签不作为本报告的权威标签计数。归属必须清楚，单独使用 block quote 不会把当前判断变成他人观点；引用结束后的当前审查正文仍受 Judge 门禁约束。技术原文证据逐字按冻结投影校验，不作为 Report 作者重新作出的法律命题。
+
+`report_validation_context` 冻结当次覆盖、检索来源、轮次、documents、support 和 loop 状态。terminal 且未选定的历史 Report 以自身冻结 selected 输入及该上下文校验 Judge、Feature、Compare、后续检索门、辅助材料和 Web 历史；新 selected 或运行中 Report 仍严格校验当前输入与当前义务。较早 v7 I/O 未登记该上下文时，support 仅按原 terminal manifest 的登记 SHA-256 及冻结 Fetch 图恢复，不采用后来选定的 support。任何历史输出及已登记输入 bytes/hash 不得重写。

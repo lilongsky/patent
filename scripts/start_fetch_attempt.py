@@ -36,6 +36,12 @@ SECURITY_SPEC = importlib.util.spec_from_file_location(
 assert SECURITY_SPEC and SECURITY_SPEC.loader
 SECURITY = importlib.util.module_from_spec(SECURITY_SPEC)
 SECURITY_SPEC.loader.exec_module(SECURITY)
+_REPLY_SPEC = importlib.util.spec_from_file_location(
+    "start_fetch_reply_context", ROOT / "scripts" / "reply_fetch_context.py"
+)
+assert _REPLY_SPEC and _REPLY_SPEC.loader
+REPLY_CONTEXT = importlib.util.module_from_spec(_REPLY_SPEC)
+_REPLY_SPEC.loader.exec_module(REPLY_CONTEXT)
 
 
 ATTEMPT_RE = re.compile(r"^attempt_(\d{3})$")
@@ -56,6 +62,7 @@ STABLE_TASK_FIELDS = frozenset({
     "mode", "publication_number", "doc_id", "doc_type", "support_doc_id",
     "fetch_contract_version", "identity_kind", "candidate_id", "source_candidate_id",
     "source_material_id", "source", "purpose",
+    "reply_round_id",
 })
 V7_PURPOSES = frozenset({"document_review", "novelty_search", "gap_search", "common_knowledge_evidence"})
 V7_PROVENANCE = frozenset({"user", "material_citation", "retrieval"})
@@ -636,6 +643,7 @@ def _build_registration(
     purpose: str | None,
     doc_type: str | None,
     identity_kind: str | None,
+    reply_round_id: str | None,
 ) -> tuple[dict[str, Any], list[Path]]:
     if type(expected_revision) is not int or expected_revision < 0:
         raise FetchStartError("expected_revision must be a non-negative integer")
@@ -643,6 +651,8 @@ def _build_registration(
         raise FetchStartError(f"expected revision {expected_revision}, found {state.get('revision')!r}")
     if mode not in FETCH_MODES:
         raise FetchStartError(f"unsupported Fetch mode: {mode}")
+    if reply_round_id is not None and mode != "comparative_docs":
+        raise FetchStartError("--reply-round-id is only valid for comparative_docs")
 
     root = state_path.parent
     input_files: list[str] = []
@@ -669,10 +679,27 @@ def _build_registration(
         normalized_doc_id = _normalise_publication(doc_id, "doc_id")
         if input_origin not in FETCH_INPUT_ORIGINS:
             raise FetchStartError("comparative_docs requires a valid input_origin")
-        task_id = _task_info_identity(root)
-        # The comparative result contract binds task_id to this exact input;
-        # keep the dependency in the immutable attempt input list.
-        input_files.append("task_info.json")
+        has_reply_citations = any(
+            isinstance(item, dict) and item.get("oa_citations_file")
+            for item in state.get("reply_rounds", {}).values()
+        )
+        if reply_round_id is None and (state.get("contract_version", 0) >= 7 or (not (root / "task_info.json").exists() and has_reply_citations)):
+            try:
+                reply_round_id = REPLY_CONTEXT.infer_round(root, state, normalized_doc_id)
+            except ValueError as exc:
+                raise FetchStartError(str(exc)) from exc
+        reply_context = REPLY_CONTEXT.derive(root, state, reply_round_id, normalized_doc_id) if reply_round_id else None
+        if reply_context:
+            if input_origin != "user_publication_id":
+                raise FetchStartError("Reply citation Fetch requires user_publication_id")
+            task_id = reply_context["task_id"]
+            input_files.extend([
+                reply_context["oa_citations_file"], reply_context["oa_citations_snapshot_file"],
+                reply_context["previous_office_action"]["result_file"], reply_context["previous_office_action"]["file_path"],
+            ])
+        else:
+            task_id = _task_info_identity(root)
+            input_files.append("task_info.json")
         if input_origin == "user_local_pdf":
             if local_pdf_path is None or batch_id is not None or d_result_file is not None:
                 raise FetchStartError("user_local_pdf requires local_pdf_path and null batch/d_result pointers")
@@ -721,6 +748,8 @@ def _build_registration(
         if input_origin == "user_local_pdf":
             metadata["local_pdf_path"] = input_files[-1]
         metadata["task_id"] = task_id
+        if reply_context:
+            metadata.update({"reply_round_id": reply_round_id, "reply_fetch_context": reply_context, "contract_version": 6})
     elif mode == "candidate_document":
         if any(value is not None for value in (publication_number, input_origin, local_pdf_path, batch_id, d_result_file, search_goal, support_doc_id, title, source_path, source_sha256)):
             raise FetchStartError("candidate_document received legacy Fetch source arguments")
@@ -836,8 +865,9 @@ def _build_registration(
         "input_files": list(input_files),
         "status": "running",
     }
+    if metadata.get("contract_version") in {6, 7}:
+        marker["contract_version"] = metadata["contract_version"]
     if metadata.get("contract_version") == 7:
-        marker["contract_version"] = 7
         marker["executor"] = dict(metadata["executor"])
     created: list[Path] = []
     token = _token(context["task_key"])
@@ -849,6 +879,10 @@ def _build_registration(
             raise FetchStartError(f"expected revision {expected_revision}, found {locked.get('revision')!r}")
         if mode == "target_patent":
             _validate_target_pointer(locked, metadata["publication_number"])
+        elif mode == "comparative_docs" and metadata.get("reply_fetch_context"):
+            observed = REPLY_CONTEXT.derive(root, locked, metadata["reply_round_id"], metadata["doc_id"])
+            if observed != metadata["reply_fetch_context"]:
+                raise FetchStartError("Reply citation Fetch source changed before registration")
         elif mode == "candidate_document":
             locked_metadata, _locked_io, _locked_files = _candidate_document_metadata(
                 root,
@@ -982,6 +1016,7 @@ def start_attempt(
     purpose: str | None = None,
     doc_type: str | None = None,
     identity_kind: str | None = None,
+    reply_round_id: str | None = None,
 ) -> dict[str, Any]:
     state_path = _state_path(Path(state_value))
     payload, _mode = UPDATER.read_recovered_state(state_path)
@@ -1013,6 +1048,7 @@ def start_attempt(
         purpose=purpose,
         doc_type=doc_type,
         identity_kind=identity_kind,
+        reply_round_id=reply_round_id,
     )
     return context
 
@@ -1051,6 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--purpose", choices=sorted(V7_PURPOSES))
     parser.add_argument("--doc-type", choices=sorted(V7_DOC_TYPES))
     parser.add_argument("--identity-kind", choices=sorted(V7_IDENTITY_KINDS))
+    parser.add_argument("--reply-round-id", help="exact registered OA citation route (contract 6)")
     try:
         args = parser.parse_args(argv)
         result = start_attempt(
@@ -1082,6 +1119,7 @@ def main(argv: list[str] | None = None) -> int:
             purpose=args.purpose,
             doc_type=args.doc_type,
             identity_kind=args.identity_kind,
+            reply_round_id=args.reply_round_id,
         )
     except (OSError, ValueError, UnicodeError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

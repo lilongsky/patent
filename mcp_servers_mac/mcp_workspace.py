@@ -88,44 +88,102 @@ def workspace_file(
     return resolved
 
 
-def atomic_write_text(path: Path, text: str, *, prefix: str = ".mcp-") -> None:
-    """Publish once through a held directory fd; never replace a target."""
-    parent = path.parent
+class StagedText:
+    """Private temporary text and its held publication-directory descriptor."""
+
+    def __init__(self, path, parent_fd, temporary_name):
+        self.path = path
+        self.parent_fd = parent_fd
+        self.temporary_name = temporary_name
+
+    def private_identity(self):
+        info = os.stat(self.temporary_name, dir_fd=self.parent_fd, follow_symlinks=False)
+        return info.st_dev, info.st_ino
+
+    def rollback(self, identity):
+        """Remove only the link to the frozen private inode owned by this write."""
+        try:
+            info = os.stat(self.path.name, dir_fd=self.parent_fd, follow_symlinks=False)
+            if (info.st_dev, info.st_ino) == identity:
+                os.unlink(self.path.name, dir_fd=self.parent_fd)
+        except FileNotFoundError:
+            pass
+
+    def publish(self, *, before_publish=None, after_publish=None):
+        identity = self.private_identity()
+        published = False
+        try:
+            if before_publish is not None:
+                before_publish()
+            try:
+                os.link(self.temporary_name, self.path.name, src_dir_fd=self.parent_fd,
+                        dst_dir_fd=self.parent_fd, follow_symlinks=False)
+            except FileExistsError as exc:
+                raise WorkspaceError("output_file already exists") from exc
+            published = True
+            os.fsync(self.parent_fd)
+            if after_publish is not None:
+                after_publish()
+        except BaseException:
+            if published:
+                self.rollback(identity)
+            raise
+
+    def close(self):
+        if self.parent_fd >= 0:
+            try:
+                os.unlink(self.temporary_name, dir_fd=self.parent_fd)
+            except FileNotFoundError:
+                pass
+            finally:
+                os.close(self.parent_fd)
+                self.parent_fd = -1
+
+
+def reserve_staged_text(path: Path, *, prefix: str = ".mcp-") -> StagedText:
+    """Hold the publication directory and one exact private temporary name."""
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        parent_fd = os.open(parent, flags)
+        parent_fd = os.open(path.parent, flags)
     except OSError as exc:
         raise WorkspaceError("output parent is not a stable directory") from exc
-    temporary_name = f"{prefix}{secrets.token_hex(16)}.tmp"
+    return StagedText(path, parent_fd, f"{prefix}{secrets.token_hex(16)}.tmp")
+
+
+def stage_text(path: Path, text: str, *, prefix: str = ".mcp-",
+               staged: StagedText | None = None) -> StagedText:
+    """Prepare private bytes, optionally using a supervisor-held reservation."""
+    if staged is None:
+        staged = reserve_staged_text(path, prefix=prefix)
+    elif staged.path != path or staged.parent_fd < 0:
+        raise WorkspaceError("private text reservation does not match output")
     temporary_fd = -1
     try:
         temporary_fd = os.open(
-            temporary_name,
+            staged.temporary_name,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
             0o600,
-            dir_fd=parent_fd,
+            dir_fd=staged.parent_fd,
         )
         with os.fdopen(temporary_fd, "w", encoding="utf-8") as handle:
             temporary_fd = -1
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        try:
-            os.link(
-                temporary_name,
-                path.name,
-                src_dir_fd=parent_fd,
-                dst_dir_fd=parent_fd,
-                follow_symlinks=False,
-            )
-        except FileExistsError as exc:
-            raise WorkspaceError("output_file already exists") from exc
-        os.fsync(parent_fd)
+        return staged
+    except BaseException:
+        staged.close()
+        raise
     finally:
         if temporary_fd >= 0:
             os.close(temporary_fd)
-        try:
-            os.unlink(temporary_name, dir_fd=parent_fd)
-        except FileNotFoundError:
-            pass
-        os.close(parent_fd)
+
+
+def atomic_write_text(path: Path, text: str, *, prefix: str = ".mcp-",
+                      before_publish=None, after_publish=None) -> None:
+    """Publish once through a held directory fd; never replace a target."""
+    staged = stage_text(path, text, prefix=prefix)
+    try:
+        staged.publish(before_publish=before_publish, after_publish=after_publish)
+    finally:
+        staged.close()

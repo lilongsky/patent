@@ -9,6 +9,7 @@ selected pointers remain the single execution truth.
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import importlib.util
 import json
@@ -1585,6 +1586,99 @@ def _record_paper_artifacts(state_path: Path, payload: Mapping[str, Any], reason
     }
 
 
+def _selected_round_result(state_path: Path, state: dict, task_key: str, agent: str) -> tuple[dict, dict, dict]:
+    task = state.get("tasks", {}).get(task_key)
+    if not isinstance(task, dict) or task.get("agent") != agent or task.get("status") != "completed":
+        raise ValueError(f"round needs completed {agent} task {task_key}")
+    binding = V7._selected_task(state_path.parent, state, agent, task_key=task_key)
+    attempt = next(item for item in task["attempts"] if item.get("attempt_id") == binding["attempt_id"])
+    raw = (state_path.parent / binding["path"]).read_bytes()
+    if agent == "compare":
+        errors: list[str] = []
+        own_state = copy.deepcopy(state)
+        for key, other in own_state["tasks"].items():
+            if other.get("agent") == "compare" and key != task_key:
+                other["selected_attempt"] = None
+        info = VALIDATOR.load_json(state_path.parent / "task_info.json", errors)
+        VALIDATOR.validate_selected_compare_chain(state_path.parent, own_state, info, errors)
+    else:
+        errors = _result_errors(state_path, state, task, attempt, raw)
+    if errors:
+        raise ValueError(f"selected {agent} is not eligible: " + "; ".join(errors[:8]))
+    V7.validate_frozen_io(state_path.parent, state, attempt)
+    return binding, attempt, json.loads(raw)
+
+
+def _patent_queue_chain(state_path: Path, state: dict, round_id: str, screen_binding: dict, queue: dict) -> dict:
+    """Join one Screen queue occurrence to its own Fetch and Compare receipts."""
+    doc_id = queue.get("doc_id")
+    if (not isinstance(doc_id, str) or queue.get("source_round_id") != round_id
+            or queue.get("d_result_file") != screen_binding["path"]):
+        raise ValueError("Screen fulltext queue source pointer differs from its selected round")
+    candidates = state.get("coordination", {}).get("candidates", {})
+    matches = []
+    for candidate_id, candidate in candidates.items():
+        if not isinstance(candidate, dict) or candidate.get("source_round_id") != round_id:
+            continue
+        observed = candidate.get("observed_identity", {})
+        if observed.get("kind") != "publication_number" or not V7._same_retrieval_identity(observed.get("value"), doc_id, "publication_number"):
+            continue
+        document = state.get("documents", {}).get(candidate_id)
+        fetch_key = document.get("task_key") if isinstance(document, dict) else None
+        task = state.get("tasks", {}).get(fetch_key)
+        if not isinstance(task, dict) or task.get("agent") != "fetch":
+            continue
+        selected = task.get("selected_attempt")
+        terminal = [item for item in task.get("attempts", []) if isinstance(item, dict) and item.get("status") == "failed"]
+        attempt = next((item for item in task.get("attempts", []) if item.get("attempt_id") == selected), None) if isinstance(selected, str) else terminal[-1] if terminal else None
+        if not isinstance(attempt, dict) or attempt.get("contract_version") != 7:
+            continue
+        source = attempt.get("source", {})
+        frozen_screens = [item for item in attempt.get("selected_inputs", []) if item.get("kind") == "screen"]
+        if (source.get("provenance") != "retrieval" or source.get("source_round_id") != round_id
+                or source.get("source_candidate_id") != candidate_id or source.get("source_material_id") != candidate.get("material_id")
+                or frozen_screens != [screen_binding]):
+            continue
+        material_bindings = [item for item in attempt.get("selected_inputs", []) if item.get("kind") == "material"]
+        if len(material_bindings) != 1:
+            raise ValueError("Screen queue candidate lacks its exact source material binding")
+        snapshot = STATE.REPLY_SECURITY.read_relative(state_path.parent, material_bindings[0]["path"], "candidate source occurrence")
+        if snapshot.digest != material_bindings[0]["sha256"]:
+            raise ValueError("Screen queue candidate source hash changed")
+        MATERIAL.validate_candidate_source_bytes(snapshot.data, candidate)
+        V7.validate_frozen_io(state_path.parent, state, attempt)
+        snapshot = STATE.REPLY_SECURITY.read_relative(state_path.parent, attempt["output_file"], "Screen queue Fetch")
+        if snapshot.digest != attempt.get("result_sha256"):
+            raise ValueError("Screen queue Fetch result changed bytes")
+        if task.get("status") == "running" or any(item.get("status") == "running" for item in task.get("attempts", [])) or any(item.get("task_key") == fetch_key for item in state.get("running_tasks", [])):
+            raise ValueError("Screen queue Fetch still has an active execution")
+        result = json.loads(snapshot.data)
+        receipt = {"candidate_id": candidate_id, "task_key": fetch_key, "attempt_id": attempt["attempt_id"], "result_file": attempt["output_file"], "result_sha256": snapshot.digest, "screen_binding": screen_binding}
+        if selected is None:
+            if task.get("status") != "failed" or document.get("status", document.get("f_status")) != "failed":
+                raise ValueError("Screen queue failure lacks exact terminal task/document")
+            _validate_failed_v7_result(state_path, state, task, attempt, snapshot.data, fetch_key, attempt["attempt_id"], attempt.get("failure_code"))
+            receipt.update(status="failed", failure_code=result.get("error_code"))
+        else:
+            if document.get("selected_f_attempt") != selected or result.get("status") != "success":
+                raise ValueError("Screen queue selected Fetch pointer is inconsistent")
+            errors = _result_errors(state_path, state, task, attempt, snapshot.data)
+            if errors:
+                raise ValueError("Screen queue Fetch rejected: " + "; ".join(errors[:8]))
+            compares = [(key, other) for key, other in state.get("tasks", {}).items() if other.get("agent") == "compare" and other.get("source_fetch_task_key") == fetch_key and isinstance(other.get("selected_attempt"), str)]
+            if len(compares) != 1:
+                raise ValueError(f"Screen fulltext queue needs one selected Compare for {doc_id}")
+            compare_key, compare_task = compares[0]
+            binding, compare_attempt, compare_result = _selected_round_result(state_path, state, compare_key, "compare")
+            if compare_attempt.get("candidate_id") != candidate_id or compare_result.get("source") != source or compare_result.get("doc_id") != result.get("doc_id"):
+                raise ValueError("Screen queue Compare differs from its source candidate Fetch")
+            receipt.update(status="completed", compare_binding=binding)
+        matches.append(receipt)
+    if len(matches) != 1:
+        raise ValueError(f"Screen fulltext queue needs exactly one source-bound Fetch for {doc_id}")
+    return matches[0]
+
+
 def _validated_gap_source_targets(
     state_path: Path,
     state: Mapping[str, Any],
@@ -3093,6 +3187,7 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("round cannot close without planned Screen batches")
         required_doc_ids: set[str] = set()
         residual_feature_ids: set[str] = set()
+        queue_receipts: list[dict] = []
         for screen_key in screen_keys:
             task = state.get("tasks", {}).get(screen_key)
             if not isinstance(task, dict) or not isinstance(task.get("selected_attempt"), str):
@@ -3103,7 +3198,7 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
             _path, full, digest = V7._regular_case_file(state_path.parent, attempt.get("output_file"), "selected Screen result")
             if digest != attempt.get("result_sha256"):
                 raise ValueError("selected Screen result changed bytes")
-            result = json.loads(full.read_text(encoding="utf-8"))
+            binding, _checked_attempt, result = _selected_round_result(state_path, state, screen_key, "screen")
             coverage = result.get("coverage_observations")
             if isinstance(route, dict):
                 screen_errors = _result_errors(state_path, state, task, attempt, full.read_bytes())
@@ -3122,40 +3217,47 @@ def intervene(state_path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
                 if not isinstance(pointer, dict) or not isinstance(pointer.get("doc_id"), str):
                     raise ValueError("Screen fulltext queue is invalid")
                 required_doc_ids.add(pointer["doc_id"])
-        for doc_id in required_doc_ids:
-            matching_docs = [item for item in state.get("documents", {}).values() if isinstance(item, dict) and item.get("doc_id") == doc_id and isinstance(item.get("selected_f_attempt"), str)]
-            if len(matching_docs) != 1:
-                raise ValueError(f"Screen fulltext queue needs exactly one selected Fetch for {doc_id}")
-            fetch_key = matching_docs[0].get("task_key")
-            compares = [task for task in state.get("tasks", {}).values() if isinstance(task, dict) and task.get("agent") == "compare" and isinstance(task.get("selected_attempt"), str) and task.get("source_fetch_task_key") == fetch_key]
-            if len(compares) != 1:
-                raise ValueError(f"Screen fulltext queue needs one selected Compare for {doc_id}")
+                queue_receipts.append(_patent_queue_chain(state_path, state, round_id, binding, pointer))
+        failed_receipts = [item for item in queue_receipts if item["status"] == "failed"]
+        source_status = "failed" if failed_receipts else "completed"
         goal = round_state.get("search_goal")
         transition_result: dict[str, Any] = {}
         def build(current: dict[str, Any]) -> list[dict[str, Any]]:
             if current.get("rounds", {}).get(round_id) != round_state:
                 raise ValueError("round changed before closing")
+            for queue_receipt in queue_receipts:
+                current_screen = V7._selected_task(state_path.parent, current, "screen", task_key=queue_receipt["screen_binding"]["task_key"])
+                if current_screen != queue_receipt["screen_binding"]:
+                    raise ValueError("Screen changed before source closure")
+                snapshot = STATE.REPLY_SECURITY.read_relative(state_path.parent, queue_receipt["result_file"], "queue Fetch before closure")
+                if snapshot.digest != queue_receipt["result_sha256"]:
+                    raise ValueError("Fetch changed before source closure")
             route_transition = None
             if route_id is not None:
                 route_transition = GAP.prepare_source_transition(
-                    state_path, current, route_id, "patent", round_id, "completed", reason,
+                    state_path, current, route_id, "patent", round_id, source_status, reason,
+                    downstream_failure_receipts=failed_receipts or None,
                 )
                 if residual_feature_ids and not residual_feature_ids <= set(route_transition["route"].get("remaining_feature_ids", [])):
                     raise ValueError("selected Screen residual IDs conflict with selected Compare coverage")
                 transition_result.update(route_transition)
-            route_complete = route_transition is None or not route_transition["route"].get("remaining_feature_ids")
+            route_complete = not failed_receipts and (route_transition is None or not route_transition["route"].get("remaining_feature_ids"))
             ops = [
-                {"op": "replace", "path": f"/rounds/{STATE.json_pointer_token(round_id)}/status", "value": "completed"},
+                {"op": "replace", "path": f"/rounds/{STATE.json_pointer_token(round_id)}/status", "value": source_status},
+                {"op": "add", "path": f"/rounds/{STATE.json_pointer_token(round_id)}/downstream_failure_receipts", "value": failed_receipts},
                 {"op": "replace", "path": f"/search_loops/{STATE.json_pointer_token(goal)}", "value": {
-                    "status": "completed", "round_id": round_id,
-                    "termination_reason": "coverage_confirmed" if route_complete else "stagnation_with_incomplete_coverage",
+                    "status": source_status, "round_id": round_id,
+                    "termination_reason": "downstream_fetch_failed" if failed_receipts else "coverage_confirmed" if route_complete else "stagnation_with_incomplete_coverage",
                     "coverage_complete": route_complete,
                 }},
                 {"op": "add", "path": "/coordination/decisions/-", "value": {
                     "kind": "close_round", "round_id": round_id, "reason": reason.strip(),
                     "screen_task_keys": list(screen_keys), "reviewed_fulltext_doc_ids": sorted(required_doc_ids),
+                    "source_status": source_status, "downstream_failure_receipts": failed_receipts,
                 }},
             ]
+            if failed_receipts and route_transition is None:
+                ops.append({"op": "add", "path": "/coverage_gap_exists", "value": True})
             if route_transition is not None:
                 route_token = STATE.json_pointer_token(route_id)
                 ops.extend([

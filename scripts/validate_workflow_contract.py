@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import importlib.util
 import json
@@ -21,6 +22,14 @@ from xml.etree import ElementTree as ET
 
 
 ROOT = Path(__file__).resolve().parents[1]
+REPORT_SEMANTICS_SPEC = importlib.util.spec_from_file_location("workflow_report_semantics", ROOT / "scripts" / "report_semantics.py")
+assert REPORT_SEMANTICS_SPEC and REPORT_SEMANTICS_SPEC.loader
+REPORT_SEMANTICS = importlib.util.module_from_spec(REPORT_SEMANTICS_SPEC)
+REPORT_SEMANTICS_SPEC.loader.exec_module(REPORT_SEMANTICS)
+LEGAL_VERDICTS_SPEC = importlib.util.spec_from_file_location("workflow_legal_verdicts", ROOT / "scripts" / "legal_verdicts.py")
+assert LEGAL_VERDICTS_SPEC and LEGAL_VERDICTS_SPEC.loader
+LEGAL_VERDICTS = importlib.util.module_from_spec(LEGAL_VERDICTS_SPEC)
+LEGAL_VERDICTS_SPEC.loader.exec_module(LEGAL_VERDICTS)
 STATE_UPDATER_PATH = ROOT / "scripts" / "update_workflow_state.py"
 STATE_UPDATER_SPEC = importlib.util.spec_from_file_location(
     "workflow_contract_state_updater", STATE_UPDATER_PATH
@@ -2307,6 +2316,7 @@ def _validate_report_follow_up_search(
     state: Mapping[str, Any] | None,
     task_dir: Path | None,
     errors: list[str],
+    use_registered_legacy_gate: bool = False,
 ) -> None:
     """Verify the optional gate and its conditional Markdown projection."""
     # Completed legacy manifests predate this field.  They remain readable;
@@ -2340,6 +2350,22 @@ def _validate_report_follow_up_search(
         try:
             normalized = SUGGESTIONS.normalize_and_validate_follow_up_search(
                 payload.get("follow_up_search"),
+                label=f"{manifest}: follow_up_search",
+            )
+        except SUGGESTIONS.SearchExpressionError as exc:
+            errors.append(f"{manifest}: {exc}")
+            return
+    elif use_registered_legacy_gate:
+        # Earlier registered Report I/O omitted the route/loop snapshot. Its
+        # original manifest digest freezes the gate; later route changes cannot
+        # replace it. Frozen source Feature IDs still bind every proposed target.
+        try:
+            follow_up = payload.get("follow_up_search")
+            suggestions = follow_up.get("suggestions", []) if isinstance(follow_up, Mapping) else []
+            targets = [target for suggestion in suggestions if isinstance(suggestion, Mapping)
+                for target in (suggestion.get("target_features", []) if isinstance(suggestion.get("target_features"), list) else []) if isinstance(target, str)] if isinstance(suggestions, list) else []
+            normalized = SUGGESTIONS.normalize_and_validate_follow_up_search(
+                follow_up, selected_feature_ids=feature_ids, expected_targets=targets,
                 label=f"{manifest}: follow_up_search",
             )
         except SUGGESTIONS.SearchExpressionError as exc:
@@ -2571,6 +2597,154 @@ def _validate_report_failure_disclosure(payload: dict, text: str, task_dir: Path
                     require(" ".join(value.split()) in rendered, f"Report failure table omits {field} for {paper.get('doc_id')}", errors)
 
 
+def _report_validation_state(task_dir: Path, state: dict, report_path: Path, manifest_path: Path, payload: dict, errors: list[str]) -> tuple[dict, dict | None, bool]:
+    """Identify a Report by its actual artifact before choosing frozen/current I/O."""
+    report = state.get("tasks", {}).get("report", {})
+    pair = tuple(SECURITY._normalize_system_alias(item) for item in (report_path, manifest_path))
+    matches = [attempt for attempt in report.get("attempts", []) if isinstance(attempt, dict)
+        and pair in _report_attempt_artifact_pairs(task_dir, report, attempt, errors)]
+    if len(matches) != 1:
+        # Legacy standalone drafts have no registered v7 I/O to interpret.
+        return state, None, False
+    attempt = matches[0]
+    io = attempt.get("role_io")
+    if not isinstance(io, dict) or attempt.get("contract_version") != 7:
+        return state, attempt, False
+    require(payload.get("attempt_id") == attempt.get("attempt_id"), "Report manifest attempt_id differs from its registered artifact", errors)
+    terminal = attempt.get("status") in {"completed", "late_completed", "superseded"}
+    historical = terminal and report.get("selected_attempt") != attempt.get("attempt_id")
+    if terminal:
+        for field, artifact in (("result_sha256", report_path), ("report_manifest_sha256", manifest_path)):
+            registered_hash = attempt.get(field)
+            valid_hash = isinstance(registered_hash, str) and SHA256_RE.fullmatch(registered_hash) is not None
+            require(valid_hash, f"Report terminal attempt {field} must be SHA-256", errors)
+            if valid_hash:
+                try:
+                    require(SECURITY.read_path(artifact, "registered Report artifact").digest == registered_hash, f"Report terminal artifact {field} mismatch", errors)
+                except (ValueError, OSError) as exc:
+                    errors.append(f"Report terminal artifact rejected: {exc}")
+    try:
+        GAP.V7.validate_frozen_io(task_dir, state, attempt, require_current_selection=not historical)
+    except (ValueError, OSError, TypeError, KeyError) as exc:
+        errors.append(f"Report frozen inputs rejected: {exc}")
+    for field in ("report_context", "report_semantics", "report_validation_context"):
+        if field in io:
+            require(payload.get(field) == io[field], f"Report {field} differs from its registered frozen dispatch", errors)
+    require(payload.get("selected_input_bindings") == attempt.get("selected_inputs"), "Report selected_input_bindings differs from its registered inputs", errors)
+    judge_bindings = [item for item in attempt.get("selected_inputs", []) if item.get("kind") == "judge"]
+    if len(judge_bindings) == 1:
+        binding = judge_bindings[0]
+        require(payload.get("selected_judge") == {"path": binding["path"], "sha256": binding["sha256"]}, "Report selected_judge differs from its frozen input", errors)
+    if "report_semantics" in io:
+        try:
+            feature_bindings = [item for item in attempt.get("selected_inputs", []) if item.get("kind") == "feature"]
+            if len(feature_bindings) != 1 or len(judge_bindings) != 1:
+                raise ValueError("Report semantic projection needs exact Feature and Judge bindings")
+            feature = json.loads(SECURITY.read_relative(task_dir, feature_bindings[0]["path"], "Report frozen Feature").data)
+            judge_result = json.loads(SECURITY.read_relative(task_dir, judge_bindings[0]["path"], "Report frozen Judge").data)
+            records = [(json.loads(SECURITY.read_relative(task_dir, item["path"], "Report frozen Compare").data), item["path"], item["sha256"])
+                for item in attempt.get("selected_inputs", []) if item.get("kind") == "compare"]
+            expected = REPORT_SEMANTICS.build_projection(feature, judge_result, records)
+            require(io["report_semantics"] == expected, "Report semantic projection differs from frozen source evidence", errors)
+        except (ValueError, OSError, TypeError, KeyError) as exc:
+            errors.append(f"Report semantic projection rejected: {exc}")
+    if not historical and "report_context" in io:
+        require(io["report_context"] == GAP.V7.report_context(state), "Report current context changed after dispatch", errors)
+    if not historical:
+        return state, attempt, False
+    frozen = copy.deepcopy(state)
+    context = io.get("report_validation_context")
+    if isinstance(context, dict):
+        frozen.update(copy.deepcopy(context))
+    summary = io.get("report_context", {}).get("summary")
+    if isinstance(summary, dict):
+        coordination = frozen.setdefault("coordination", {})
+        for key in ("materials", "candidates", "obligations", "maintenance", "evidence_revision"):
+            if key in summary:
+                coordination[key] = copy.deepcopy(summary[key])
+        coordination.setdefault("intent", {})["current"] = copy.deepcopy(summary.get("current_intent"))
+    if not isinstance(context, dict) and "review_support_manifest" in payload:
+        # Earlier v7 Report I/O froze the support Fetch results, while the
+        # immutable Report manifest recorded the normalized Markdown hashes.
+        # Rebuild those pointers from that original graph; later selections
+        # cannot redefine which support document the historical Report used.
+        frozen["review_support_documents"] = {}
+        for entry in payload.get("review_support_manifest", []) if isinstance(payload.get("review_support_manifest"), list) else []:
+            if not isinstance(entry, dict):
+                continue
+            support_id = entry.get("support_doc_id")
+            bindings = [item for item in attempt.get("selected_inputs", []) if item.get("kind") == "fetch" and item.get("task_key") == f"fetch_support_{support_id}"]
+            require(len(bindings) == 1, "Report historical support lacks one frozen Fetch binding", errors)
+            if len(bindings) != 1:
+                continue
+            binding = bindings[0]
+            try:
+                result = json.loads(SECURITY.read_relative(task_dir, binding["path"], "Report frozen support Fetch").data)
+                require(result.get("mode") == "review_support_document" and result.get("support_doc_id") == support_id
+                    and result.get("file_path") == entry.get("path") and result.get("title") == entry.get("title"),
+                    "Report historical support differs from its frozen Fetch", errors)
+                frozen["review_support_documents"][support_id] = {"classification": "review_support", "title": entry.get("title"),
+                    "task_key": binding["task_key"], "selected_attempt": binding["attempt_id"], "result_file": binding["path"],
+                    "result_sha256": binding["sha256"], "fulltext_file": entry.get("path"), "fulltext_sha256": entry.get("sha256")}
+            except (ValueError, OSError, TypeError, KeyError) as exc:
+                errors.append(f"Report historical support rejected: {exc}")
+    # Selection is reconstructed from the Report's immutable source receipts,
+    # never from later selected attempts or arbitrary manifest pointers.
+    for task in frozen.get("tasks", {}).values():
+        if isinstance(task, dict):
+            task["selected_attempt"] = None
+    for binding in attempt.get("selected_inputs", []):
+        if binding.get("kind") == "failure_disclosure":
+            continue
+        key = binding.get("task_key")
+        task = frozen.get("tasks", {}).get(key)
+        if isinstance(task, dict):
+            task["selected_attempt"] = binding.get("attempt_id")
+            task["status"] = "completed"
+    return frozen, attempt, True
+
+
+def _validate_report_semantic_projection(text: str, projection: dict, errors: list[str], label: str) -> None:
+    # Frozen sections must be visible document sections.  Invisible comments
+    # cannot supply the required evidence/conclusion while ordinary prose says
+    # the opposite. Code examples cannot supply authoritative sections either.
+    text = LEGAL_VERDICTS.visible_markdown(text)
+    section_text = re.sub(r"(?ms)^\s*(`{3,}|~{3,}).*?^\s*\1\s*$", "", text)
+    headings = _markdown_all_atx_headings(section_text)
+    try:
+        sections = ((REPORT_SEMANTICS.EVIDENCE_TITLE, REPORT_SEMANTICS.evidence_markdown(projection)),
+                    (REPORT_SEMANTICS.CONCLUSION_TITLE, REPORT_SEMANTICS.conclusion_markdown(projection)))
+    except (KeyError, TypeError, ValueError) as exc:
+        errors.append(f"{label}: Report semantic projection is malformed: {exc}")
+        return
+    frozen_sections = []
+    for title, expected in sections:
+        found = [item for item in headings if item[3] == title]
+        require(len(found) == 1, f"{label}: Report requires one {title} section", errors)
+        if len(found) != 1:
+            continue
+        start, end, level, _title = found[0]
+        boundary = next((offset for offset, _end, other_level, _name in headings if offset >= end and other_level <= level), len(section_text))
+        rendered = section_text[start:boundary].strip()
+        require(rendered == expected, f"{label}: Report {title} must exactly render frozen claim/evidence/Judge projection", errors)
+        frozen_sections.append((start, boundary))
+    # Exact frozen sections are checked above. Analyze the rest as the Report
+    # author's prose, avoiding reinterpreting verbatim prior-art evidence quotes.
+    prose = section_text
+    for start, end in sorted(frozen_sections, reverse=True):
+        prose = prose[:start] + "\n" * prose[start:end].count("\n") + prose[end:]
+    # Exact frozen rendering is the authority for canonical Judge values,
+    # including a current Judge's discussion of an earlier OA. Speaker
+    # heuristics apply only to additional prose outside these bound sections.
+    authoritative = LEGAL_VERDICTS.current_author_markdown(prose)
+    for label_text in ("案件结论", "驳回类型", "新颖性结论", "创造性结论"):
+        occurrences = re.findall(re.escape(label_text) + r"\s*[：:]", authoritative)
+        require(not occurrences, f"{label}: Report authoritative conclusion label {label_text!r} must occur once in the frozen conclusion section", errors)
+    judge = dict(projection.get("judge_summary", {}))
+    judge["claim_results"] = projection.get("claim_results", [])
+    errors.extend(f"{label}: {item}" for item in LEGAL_VERDICTS.legal_verdict_conflicts(prose, judge))
+
+
 def validate_report_markdown(path: Path, errors: list[str], *, state: dict | None = None, task_dir: Path | None = None, strict: bool = False, manifest_path: Path | None = None) -> None:
     try:
         text = path.read_text(encoding="utf-8")
@@ -2639,6 +2813,14 @@ def validate_report_markdown(path: Path, errors: list[str], *, state: dict | Non
         require(term in text, f"{path}: report is missing required section {term!r}", errors)
     if not strict:
         return
+    actual_state = state
+    registered_attempt = None
+    historical_report = False
+    if isinstance(state, dict) and isinstance(task_dir, Path):
+        state, registered_attempt, historical_report = _report_validation_state(task_dir, state, path, manifest, payload, errors)
+    projection = registered_attempt.get("role_io", {}).get("report_semantics") if isinstance(registered_attempt, dict) else payload.get("report_semantics")
+    if isinstance(projection, dict):
+        _validate_report_semantic_projection(text, projection, errors, str(path))
     evidence_manifest = payload.get("selected_evidence_manifest", payload.get("evidence_manifest"))
     require(isinstance(evidence_manifest, (dict, list)) and bool(evidence_manifest), f"{manifest}: selected evidence manifest with paths and SHA-256 is required", errors)
     entries = list(evidence_manifest.values()) if isinstance(evidence_manifest, dict) else evidence_manifest
@@ -2655,7 +2837,7 @@ def validate_report_markdown(path: Path, errors: list[str], *, state: dict | Non
                 require(evidence_path is not None and evidence_path.is_file(), f"{manifest}: evidence manifest entry {index} path does not exist", errors)
                 if evidence_path is not None and evidence_path.is_file() and isinstance(entry.get("sha256"), str):
                     require(hashlib.sha256(evidence_path.read_bytes()).hexdigest() == entry["sha256"], f"{manifest}: evidence manifest entry {index} SHA-256 mismatch", errors)
-    _validate_report_failure_disclosure(payload, text, task_dir, state, evidence_paths, errors, report_path=path, manifest_path=manifest)
+    _validate_report_failure_disclosure(payload, text, task_dir, actual_state, evidence_paths, errors, report_path=path, manifest_path=manifest)
     review_support_manifest = payload.get("review_support_manifest")
     if review_support_manifest is not None:
         require(isinstance(review_support_manifest, list), f"{manifest}: review_support_manifest must be an array", errors)
@@ -2730,6 +2912,9 @@ def validate_report_markdown(path: Path, errors: list[str], *, state: dict | Non
             state,
             errors=history_errors,
         )
+        if historical_report and "report_validation_context" not in (registered_attempt or {}).get("role_io", {}):
+            expected_history = payload.get("historical_evidence", [])
+            history_errors = []
         errors.extend(f"{manifest}: {error}" for error in history_errors)
         if expected_history:
             require(
@@ -2760,6 +2945,7 @@ def validate_report_markdown(path: Path, errors: list[str], *, state: dict | Non
             state=state,
             task_dir=task_dir,
             errors=errors,
+            use_registered_legacy_gate=historical_report and "report_validation_context" not in (registered_attempt or {}).get("role_io", {}),
         )
 
 def resolve_under(root: Path, relative: object, label: str, errors: list[str]) -> Path | None:
@@ -3442,6 +3628,25 @@ def validate_feature_result(
         )
         if not claim_only:
             continue
+    if claim_only:
+        validate_claim_feature_semantics(result_path, result, task_info, errors, require_claim_feature_sets=True)
+
+
+def validate_claim_feature_semantics(result_path: Path, result: dict, task_info: dict | None, errors: list[str], *, require_claim_feature_sets: bool = False) -> None:
+    """Shared exact claim coverage and source-anchor gate for root and Reply."""
+    claims = task_info.get("claims") if isinstance(task_info, dict) else None
+    require(isinstance(claims, list) and bool(claims), f"{result_path}: claims context is required", errors)
+    valid_claims = [item for item in claims if isinstance(item, dict) and type(item.get("claim_number")) is int and item["claim_number"] > 0] if isinstance(claims, list) else []
+    numbers = [item["claim_number"] for item in valid_claims]
+    require(isinstance(claims, list) and len(valid_claims) == len(claims) and len(numbers) == len(set(numbers)), f"{result_path}: claims must have unique positive integer numbers", errors)
+    claims_by_number = {item["claim_number"]: item for item in valid_claims}
+    features = result.get("atomic_features")
+    require(isinstance(features, list) and bool(features), f"{result_path}: atomic_features must be non-empty", errors)
+    features = features if isinstance(features, list) else []
+    for feature in features:
+        if not isinstance(feature, dict):
+            errors.append(f"{result_path}: atomic feature must be an object")
+            continue
         source_claim = feature.get("source_claim")
         claim = claims_by_number.get(source_claim)
         quote = normalize_claim_fragment(feature.get("claim_quote"))
@@ -3469,8 +3674,6 @@ def validate_feature_result(
                         errors,
                     )
 
-    if not claim_only:
-        return
     ids = [feature.get("id") for feature in features if isinstance(feature, dict)]
     string_ids = [item for item in ids if isinstance(item, str)]
     require(len(string_ids) == len(ids) and len(string_ids) == len(set(string_ids)), f"{result_path}: feature ids must be unique strings", errors)
@@ -3511,7 +3714,8 @@ def validate_feature_result(
             "inherited_feature_ids": list(dict.fromkeys(inherited)),
             "necessary_feature_ids": necessary,
         })
-    require(result.get("claim_feature_sets") == expected_sets, f"{result_path}: claim_feature_sets must equal mechanically derived own/inherited feature sets", errors)
+    if require_claim_feature_sets:
+        require(result.get("claim_feature_sets") == expected_sets, f"{result_path}: claim_feature_sets must equal mechanically derived own/inherited feature sets", errors)
 
 
 def validate_target_task_info_binding(
@@ -3709,6 +3913,83 @@ def _valid_id_list(value: object, valid_ids: set[str], label: str, errors: list[
     return strings
 
 
+def validate_compare_feature_evidence(result_path: Path, feature: dict | None, matrix: object, fulltext_text: str | None, errors: list[str]) -> dict[str, str]:
+    """Shared full-text evidence gate, independent of root/Reply namespaces."""
+    require(isinstance(fulltext_text, str), f"{result_path}: selected fulltext bytes are required", errors)
+    feature_items = feature.get("atomic_features") if isinstance(feature, dict) else None
+    feature_ids = [item.get("id") for item in feature_items if isinstance(item, dict)] if isinstance(feature_items, list) else []
+    valid_ids = {item for item in feature_ids if isinstance(item, str)}
+    require(len(feature_ids) == len(valid_ids), f"{result_path}: selected Feature IDs must be unique", errors)
+    require(isinstance(matrix, list) and len(matrix) == len(valid_ids), f"{result_path}: feature_matrix must have exactly one row per selected F", errors)
+    matrix_ids = [row.get("feature_id") for row in matrix if isinstance(row, dict)] if isinstance(matrix, list) else []
+    require(matrix_ids == feature_ids, f"{result_path}: feature_matrix must cover selected F in order exactly once", errors)
+    rows_by_id = {
+        row.get("feature_id"): row
+        for row in matrix
+        if isinstance(row, dict) and isinstance(row.get("feature_id"), str)
+    } if isinstance(matrix, list) else {}
+    by_feature = {
+        item.get("id"): item
+        for item in feature_items
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    } if isinstance(feature_items, list) else {}
+    statuses: dict[str, str] = {}
+    for row in matrix if isinstance(matrix, list) else []:
+        if not isinstance(row, dict):
+            errors.append(f"{result_path}: feature_matrix row must be an object")
+            continue
+        feature_id = row.get("feature_id")
+        if not isinstance(feature_id, str) or feature_id not in valid_ids:
+            errors.append(f"{result_path}: feature_matrix contains invalid feature ID {feature_id!r}")
+            continue
+        source = by_feature.get(feature_id, {})
+        require(row.get("feature_text") == source.get("claim_quote"), f"{result_path}: feature_matrix {feature_id!r} feature_text must equal claim_quote byte-for-byte", errors)
+        status = row.get("match_status")
+        require(status in COMPARE_MATCH_STATUSES, f"{result_path}: feature_matrix {feature_id!r} match_status is invalid", errors)
+        if status in COMPARE_MATCH_STATUSES:
+            statuses[feature_id] = status
+        reference = row.get("evidence_ref_feature_id")
+        if reference is not None:
+            require(isinstance(reference, str) and reference in valid_ids, f"{result_path}: feature_matrix {feature_id!r} evidence_ref_feature_id is invalid", errors)
+            require(reference != feature_id, f"{result_path}: feature_matrix {feature_id!r} cannot self-reference evidence", errors)
+            referenced = rows_by_id.get(reference) if isinstance(reference, str) else None
+            require(
+                isinstance(referenced, dict)
+                and referenced.get("evidence_type") == "direct_quote"
+                and isinstance(referenced.get("evidence_quote"), str)
+                and bool(referenced.get("evidence_quote"))
+                and referenced.get("evidence_ref_feature_id") is None,
+                f"{result_path}: feature_matrix {feature_id!r} evidence_ref_feature_id must name an independent direct_quote row",
+                errors,
+            )
+        evidence_type = row.get("evidence_type")
+        evidence_quote = row.get("evidence_quote")
+        location = row.get("disclosure_location")
+        reason = row.get("reason")
+        require(evidence_type in {"direct_quote", "faithful_summary", "none"}, f"{result_path}: feature_matrix {feature_id!r} evidence_type is invalid", errors)
+        require(isinstance(evidence_quote, str), f"{result_path}: feature_matrix {feature_id!r} evidence_quote must be a string", errors)
+        require(isinstance(location, str), f"{result_path}: feature_matrix {feature_id!r} disclosure_location must be a string", errors)
+        require(isinstance(reason, str) and bool(reason.strip()), f"{result_path}: feature_matrix {feature_id!r} reason must be non-empty", errors)
+        if status in {"full", "equivalent"}:
+            require(evidence_type == "direct_quote", f"{result_path}: feature_matrix {feature_id!r} full/equivalent requires direct_quote evidence", errors)
+            require(bool(location.strip()) if isinstance(location, str) else False, f"{result_path}: feature_matrix {feature_id!r} disclosure_location is required", errors)
+            require(bool(evidence_quote.strip()) if isinstance(evidence_quote, str) else False, f"{result_path}: feature_matrix {feature_id!r} evidence_quote is required", errors)
+            if isinstance(evidence_quote, str) and fulltext_text is not None:
+                require(evidence_quote in fulltext_text, f"{result_path}: feature_matrix {feature_id!r} evidence_quote is not present in selected Fetch fulltext", errors)
+        elif status == "partial":
+            require(evidence_type in {"direct_quote", "faithful_summary"}, f"{result_path}: feature_matrix {feature_id!r} partial requires direct_quote or faithful_summary evidence", errors)
+            require(bool(location.strip()) if isinstance(location, str) else False, f"{result_path}: feature_matrix {feature_id!r} disclosure_location is required", errors)
+            require(bool(evidence_quote.strip()) if isinstance(evidence_quote, str) else False, f"{result_path}: feature_matrix {feature_id!r} evidence_quote is required", errors)
+            if evidence_type == "direct_quote" and isinstance(evidence_quote, str) and fulltext_text is not None:
+                require(evidence_quote in fulltext_text, f"{result_path}: feature_matrix {feature_id!r} direct_quote is not present in selected Fetch fulltext", errors)
+        elif status == "missing":
+            require(evidence_type == "none", f"{result_path}: feature_matrix {feature_id!r} missing requires evidence_type=none", errors)
+            require(evidence_quote == "", f"{result_path}: feature_matrix {feature_id!r} missing evidence_quote must be empty", errors)
+            require(reference is None, f"{result_path}: feature_matrix {feature_id!r} missing cannot reference evidence", errors)
+
+    return statuses
+
+
 def validate_compare_result(
     result_path: Path,
     result: dict,
@@ -3807,72 +4088,7 @@ def validate_compare_result(
     valid_ids = {item for item in feature_ids if isinstance(item, str)}
     require(len(feature_ids) == len(valid_ids), f"{result_path}: selected Feature IDs must be unique", errors)
     matrix = result.get("feature_matrix")
-    require(isinstance(matrix, list) and len(matrix) == len(valid_ids), f"{result_path}: feature_matrix must have exactly one row per selected F", errors)
-    matrix_ids = [row.get("feature_id") for row in matrix if isinstance(row, dict)] if isinstance(matrix, list) else []
-    require(matrix_ids == feature_ids, f"{result_path}: feature_matrix must cover selected F in order exactly once", errors)
-    rows_by_id = {
-        row.get("feature_id"): row
-        for row in matrix
-        if isinstance(row, dict) and isinstance(row.get("feature_id"), str)
-    } if isinstance(matrix, list) else {}
-    by_feature = {
-        item.get("id"): item
-        for item in feature_items
-        if isinstance(item, dict) and isinstance(item.get("id"), str)
-    } if isinstance(feature_items, list) else {}
-    statuses: dict[str, str] = {}
-    for row in matrix if isinstance(matrix, list) else []:
-        if not isinstance(row, dict):
-            errors.append(f"{result_path}: feature_matrix row must be an object")
-            continue
-        feature_id = row.get("feature_id")
-        if not isinstance(feature_id, str) or feature_id not in valid_ids:
-            errors.append(f"{result_path}: feature_matrix contains invalid feature ID {feature_id!r}")
-            continue
-        source = by_feature.get(feature_id, {})
-        require(row.get("feature_text") == source.get("claim_quote"), f"{result_path}: feature_matrix {feature_id!r} feature_text must equal claim_quote byte-for-byte", errors)
-        status = row.get("match_status")
-        require(status in COMPARE_MATCH_STATUSES, f"{result_path}: feature_matrix {feature_id!r} match_status is invalid", errors)
-        if status in COMPARE_MATCH_STATUSES:
-            statuses[feature_id] = status
-        reference = row.get("evidence_ref_feature_id")
-        if reference is not None:
-            require(isinstance(reference, str) and reference in valid_ids, f"{result_path}: feature_matrix {feature_id!r} evidence_ref_feature_id is invalid", errors)
-            require(reference != feature_id, f"{result_path}: feature_matrix {feature_id!r} cannot self-reference evidence", errors)
-            referenced = rows_by_id.get(reference) if isinstance(reference, str) else None
-            require(
-                isinstance(referenced, dict)
-                and referenced.get("evidence_type") == "direct_quote"
-                and isinstance(referenced.get("evidence_quote"), str)
-                and bool(referenced.get("evidence_quote"))
-                and referenced.get("evidence_ref_feature_id") is None,
-                f"{result_path}: feature_matrix {feature_id!r} evidence_ref_feature_id must name an independent direct_quote row",
-                errors,
-            )
-        evidence_type = row.get("evidence_type")
-        evidence_quote = row.get("evidence_quote")
-        location = row.get("disclosure_location")
-        reason = row.get("reason")
-        require(evidence_type in {"direct_quote", "faithful_summary", "none"}, f"{result_path}: feature_matrix {feature_id!r} evidence_type is invalid", errors)
-        require(isinstance(evidence_quote, str), f"{result_path}: feature_matrix {feature_id!r} evidence_quote must be a string", errors)
-        require(isinstance(location, str), f"{result_path}: feature_matrix {feature_id!r} disclosure_location must be a string", errors)
-        require(isinstance(reason, str) and bool(reason.strip()), f"{result_path}: feature_matrix {feature_id!r} reason must be non-empty", errors)
-        if status in {"full", "equivalent"}:
-            require(evidence_type == "direct_quote", f"{result_path}: feature_matrix {feature_id!r} full/equivalent requires direct_quote evidence", errors)
-            require(bool(location.strip()) if isinstance(location, str) else False, f"{result_path}: feature_matrix {feature_id!r} disclosure_location is required", errors)
-            require(bool(evidence_quote.strip()) if isinstance(evidence_quote, str) else False, f"{result_path}: feature_matrix {feature_id!r} evidence_quote is required", errors)
-            if isinstance(evidence_quote, str) and fulltext_text is not None:
-                require(evidence_quote in fulltext_text, f"{result_path}: feature_matrix {feature_id!r} evidence_quote is not present in selected Fetch fulltext", errors)
-        elif status == "partial":
-            require(evidence_type in {"direct_quote", "faithful_summary"}, f"{result_path}: feature_matrix {feature_id!r} partial requires direct_quote or faithful_summary evidence", errors)
-            require(bool(location.strip()) if isinstance(location, str) else False, f"{result_path}: feature_matrix {feature_id!r} disclosure_location is required", errors)
-            require(bool(evidence_quote.strip()) if isinstance(evidence_quote, str) else False, f"{result_path}: feature_matrix {feature_id!r} evidence_quote is required", errors)
-            if evidence_type == "direct_quote" and isinstance(evidence_quote, str) and fulltext_text is not None:
-                require(evidence_quote in fulltext_text, f"{result_path}: feature_matrix {feature_id!r} direct_quote is not present in selected Fetch fulltext", errors)
-        elif status == "missing":
-            require(evidence_type == "none", f"{result_path}: feature_matrix {feature_id!r} missing requires evidence_type=none", errors)
-            require(evidence_quote == "", f"{result_path}: feature_matrix {feature_id!r} missing evidence_quote must be empty", errors)
-            require(reference is None, f"{result_path}: feature_matrix {feature_id!r} missing cannot reference evidence", errors)
+    statuses = validate_compare_feature_evidence(result_path, feature, matrix, fulltext_text, errors)
 
     claim_list = task_info.get("claims") if isinstance(task_info, dict) else None
     require(isinstance(claim_list, list) and claim_list, f"{result_path}: Compare requires task_info claims", errors)

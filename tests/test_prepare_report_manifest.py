@@ -42,7 +42,8 @@ class PrepareReportManifestTest(unittest.TestCase):
             "attempt_id": "attempt_001",
             "retrieval_contract_version": 3,
             "feature_scope": "claim_only",
-            "atomic_features": [{"id": "F1"}],
+            "atomic_features": [{"id": "F1", "claim_quote": "一种方法。"}],
+            "claim_feature_sets": [{"claim_number": 1, "own_feature_ids": ["F1"], "inherited_feature_ids": [], "necessary_feature_ids": ["F1"]}],
         }
         feature_path = self.root / "attempts/feature/attempt_001/result.json"
         feature_hash = write_json(feature_path, feature)
@@ -51,6 +52,7 @@ class PrepareReportManifestTest(unittest.TestCase):
             "task_key": "compare_D1",
             "attempt_id": "attempt_001",
             "doc_id": "D1",
+            "feature_matrix": [{"feature_id": "F1", "match_status": "missing", "evidence_type": "none", "evidence_quote": "", "disclosure_location": "", "evidence_ref_feature_id": None}],
         }
         compare_path = self.root / "attempts/compare_D1/attempt_001/result.json"
         compare_hash = write_json(compare_path, compare)

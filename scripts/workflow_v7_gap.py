@@ -2036,6 +2036,7 @@ def prepare_source_transition(
     source_status: str,
     reason: str,
     terminal_receipt: Mapping[str, Any] | None = None,
+    downstream_failure_receipts: list[dict] | None = None,
 ) -> dict[str, Any]:
     """Build the next route state from a source closed within the caller's lock."""
     if source not in {"patent", "paper", "web"} or source_status not in {"completed", "failed", "blocked"}:
@@ -2054,11 +2055,54 @@ def prepare_source_transition(
     if progress.get(source) != "running" and not preterminal_failure:
         raise ValueError(f"gap route has not authorized {source}")
     failure_attempt: tuple[str, str, int] | None = None
-    if source_status in {"failed", "blocked"}:
+    exhausted_candidates: set[str] = set()
+    if downstream_failure_receipts:
+        if source_status != "failed" or source != "patent" or terminal_receipt is not None:
+            raise ValueError("downstream Fetch exhaustion requires the failed Patent source path")
+        # Revalidate the exact ended failure under this same transition lock.
+        # These candidate obligations remain in state; only this source may
+        # finish processing and hand its uncovered features to the next source.
+        validator = _module("gap_downstream_failure_validator", "validate_workflow_contract.py")
+        for receipt in downstream_failure_receipts:
+            key, aid = receipt.get("task_key"), receipt.get("attempt_id")
+            task = current.get("tasks", {}).get(key)
+            attempts = task.get("attempts", []) if isinstance(task, Mapping) else []
+            matches = [item for item in attempts if item.get("attempt_id") == aid]
+            if len(matches) != 1 or task.get("agent") != "fetch" or task.get("status") != "failed" or task.get("selected_attempt") is not None:
+                raise ValueError("downstream Fetch exhaustion lost its terminal task")
+            attempt = matches[0]
+            source_binding = attempt.get("source", {})
+            candidate_id = receipt.get("candidate_id")
+            candidate = current.get("coordination", {}).get("candidates", {}).get(candidate_id)
+            if (attempt.get("status") != "failed" or attempt.get("contract_version") != 7
+                    or source_binding.get("source_round_id") != round_id or source_binding.get("source_candidate_id") != candidate_id
+                    or not isinstance(candidate, Mapping) or candidate.get("source_round_id") != round_id
+                    or any(item.get("task_key") == key for item in current.get("running_tasks", []))
+                    or any(item.get("status") == "running" for item in attempts)):
+                raise ValueError("downstream Fetch exhaustion differs from its candidate round or remains active")
+            binding = receipt.get("screen_binding")
+            if not isinstance(binding, Mapping) or binding not in attempt.get("selected_inputs", []) or binding.get("kind") != "screen":
+                raise ValueError("downstream Fetch exhaustion lacks its exact Screen binding")
+            if V7._selected_task(Path(state_path).parent, current, "screen", task_key=binding.get("task_key")) != binding:
+                raise ValueError("downstream Fetch exhaustion Screen selection changed")
+            relative, full, digest = V7._regular_case_file(Path(state_path).parent, receipt.get("result_file"), "failed downstream Fetch")
+            if relative != attempt.get("output_file") or digest != receipt.get("result_sha256") or digest != attempt.get("result_sha256"):
+                raise ValueError("downstream Fetch exhaustion hash changed")
+            result = json.loads(full.read_text())
+            if result.get("status") != "failed" or result.get("error_code") != receipt.get("failure_code"):
+                raise ValueError("downstream Fetch exhaustion typed failure changed")
+            errors: list[str] = []
+            validator.validate_fetch_attempt(Path(state_path).parent, Path(state_path).parent / attempt["attempt_dir"], full, key, aid, attempt, result, errors, dict(current))
+            if errors:
+                raise ValueError("downstream Fetch exhaustion rejected: " + "; ".join(errors[:4]))
+            V7.validate_frozen_io(Path(state_path).parent, current, attempt)
+            exhausted_candidates.add(candidate_id)
+    elif source_status in {"failed", "blocked"}:
         failure_attempt = _terminal_failure_receipt(
             Path(state_path).parent, current, route_id, source, round_id, terminal_receipt, source_status,
         )
-    pending = _pending_route_obligations(current, route_id, source, round_id)
+    pending = [key for key in _pending_route_obligations(current, route_id, source, round_id)
+        if current.get("coordination", {}).get("obligations", {}).get(key, {}).get("candidate_id") not in exhausted_candidates]
     if pending:
         raise ValueError("gap route source still has required Fetch/Compare obligations: " + ", ".join(pending[:5]))
 

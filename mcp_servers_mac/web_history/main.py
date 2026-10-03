@@ -15,6 +15,7 @@ silently turned into an empty archive result.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import email.utils
@@ -388,6 +389,9 @@ class Deadline:
     def expired(self) -> bool:
         return self.seconds >= 0 and self.clock() - self.started >= self.seconds
 
+    def remaining(self) -> float:
+        return float("inf") if self.seconds < 0 else max(0.0, self.seconds - (self.clock() - self.started))
+
 
 def _time_slice_seconds(value: Any = None) -> float:
     if value is not None:
@@ -684,7 +688,7 @@ class CCRateLimiter:
         return self.path.open("a+", encoding="ascii")
 
     @contextlib.contextmanager
-    def slot(self, retry_after: float | None = None) -> Iterator[None]:
+    def slot(self, retry_after: float | None = None, *, deadline: Deadline | None = None) -> Iterator[None]:
         handle = self._open()
         self._handle = handle
         locked = False
@@ -694,8 +698,14 @@ class CCRateLimiter:
             except ImportError as exc:  # pragma: no cover - this service targets macOS
                 raise HistoryServiceError("fcntl is required for the Common Crawl cross-process limiter") from exc
             try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                locked = True
+                while not locked:
+                    if deadline is not None and deadline.expired():
+                        raise TimeSliceExpired("time_slice")
+                    try:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked = True
+                    except BlockingIOError:
+                        self.sleeper(min(0.05, deadline.remaining()) if deadline else 0.05)
             except OSError as exc:
                 raise HistoryServiceError("could not acquire the Common Crawl cross-process limiter") from exc
             handle.seek(0)
@@ -707,7 +717,12 @@ class CCRateLimiter:
             now = self.clock()
             wait_for = max(0.0, next_allowed - now, retry_after or 0.0)
             if wait_for:
+                if deadline is not None and wait_for >= deadline.remaining():
+                    # Leave the provider's future timestamp intact for a resume.
+                    raise TimeSliceExpired("time_slice")
                 self.sleeper(wait_for)
+            if deadline is not None and deadline.expired():
+                raise TimeSliceExpired("time_slice")
             yield
             next_value = self.clock() + self.interval_seconds
             if retry_after:
@@ -1214,22 +1229,30 @@ def _http_get(
         raise TimeSliceExpired("time_slice")
 
     def request() -> Any:
+        if deadline.expired():
+            raise TimeSliceExpired("time_slice")
+        # Test deadlines predating remaining() still supply expired().
+        remaining = deadline.remaining() if hasattr(deadline, "remaining") else timeout
+        if remaining <= 0:
+            raise TimeSliceExpired("time_slice")
+        request_timeout = min(timeout, remaining)
         try:
-            return client.get(url, params=params, headers=headers, timeout=timeout, follow_redirects=True)
-        except TypeError:
-            # Small test doubles and older httpx clients may not expose
-            # follow_redirects; retaining the explicit fallback keeps the
-            # provider verification logic independent of that detail.
             try:
-                return client.get(url, params=params, headers=headers, timeout=timeout)
-            except (httpx.HTTPError, OSError, TimeoutError) as exc:
-                raise ProviderTransportError(_safe_error(exc)) from exc
+                response = client.get(url, params=params, headers=headers, timeout=request_timeout, follow_redirects=True)
+            except TypeError:
+                # Retain the injected-client seam used by small callers.
+                response = client.get(url, params=params, headers=headers, timeout=request_timeout)
         except (httpx.HTTPError, OSError, TimeoutError) as exc:
+            if deadline.expired():
+                raise TimeSliceExpired("time_slice") from exc
             raise ProviderTransportError(_safe_error(exc)) from exc
+        if deadline.expired():
+            raise TimeSliceExpired("time_slice")
+        return response
 
     if limiter is None:
         return request()
-    with limiter.slot():
+    with limiter.slot(deadline=deadline):
         response = request()
         retry_after = _retry_after_seconds(_response_headers(response).get("retry-after"))
         if retry_after:
@@ -1706,7 +1729,9 @@ def _cc_provider(
                 previous_provider = value
                 break
     prior_cursor = prior_result.get("next_cursor") if isinstance(prior_result, Mapping) else None
-    errors: list[str] = list(previous_provider.get("errors", [])) if isinstance(previous_provider.get("errors"), list) else []
+    # An earlier slice expiry belongs to its immutable receipt. A successful
+    # continuation must not inherit it as a current provider failure.
+    errors: list[str] = [value for value in previous_provider.get("errors", []) if value != "time_slice"] if isinstance(previous_provider.get("errors"), list) else []
     collection_index_file = previous_provider.get("collection_index_file") if previous_provider else None
     collection_index_sha = previous_provider.get("collection_index_sha256") if previous_provider else None
     collections: list[dict[str, Any]] = []
@@ -2257,10 +2282,42 @@ def _query_date_compact(value: str | None) -> str | None:
     return _parse_date(value, "claimed_publication_date").strftime("%Y%m%d")
 
 
+class _DeadlineHTTPClient:
+    """Buffer the whole response within one absolute request budget.
+
+    HTTPX's read timeout resets for each chunk. Cancelling the asynchronous
+    request bounds headers, redirects and the complete body together, and
+    closes the in-flight connection before returning to the sync dispatcher.
+    """
+
+    def __init__(self, timeout: float) -> None:
+        self.loop = asyncio.new_event_loop()
+        self.timeout = timeout
+        self.client: httpx.AsyncClient | None = None
+
+    async def _get(self, url: str, kwargs: Mapping[str, Any]) -> Any:
+        if self.client is None:
+            self.client = httpx.AsyncClient(timeout=self.timeout)
+        return await self.client.get(url, **kwargs)
+
+    def get(self, url: str, **kwargs: Any) -> Any:
+        budget = kwargs["timeout"]
+        return self.loop.run_until_complete(
+            asyncio.wait_for(self._get(url, kwargs), timeout=budget)
+        )
+
+    def close(self) -> None:
+        try:
+            if self.client is not None:
+                self.loop.run_until_complete(self.client.aclose())
+        finally:
+            self.loop.close()
+
+
 def _new_http_client(client: Any, timeout: float) -> tuple[Any, bool]:
     if client is not None:
         return client, False
-    return httpx.Client(timeout=timeout), True
+    return _DeadlineHTTPClient(timeout), True
 
 
 def _write_receipt(

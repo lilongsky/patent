@@ -17,6 +17,9 @@ import os
 import sys
 import tempfile
 import urllib.parse
+import fcntl
+import subprocess
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -196,8 +199,8 @@ def _patch_httpx_client(monkeypatch: pytest.MonkeyPatch, callback: Callable[[Any
     def wrapped(request: Any, *args: Any, **kwargs: Any) -> FakeResponse:
         return callback(request, log)
 
-    # The production service uses one synchronous httpx client.  Keep the
-    # mock at that exact boundary so tests do not require a second urllib seam.
+    # Keep provider fixtures at the client's factory boundary; public stdio
+    # transport tests exercise the real deadline-bounded HTTPX adapter.
     class FakeClient:
         def __enter__(self) -> "FakeClient":
             return self
@@ -219,7 +222,8 @@ def _patch_httpx_client(monkeypatch: pytest.MonkeyPatch, callback: Callable[[Any
             })()
             return callback(request, log)
 
-    monkeypatch.setattr(SERVICE.httpx, "Client", lambda **_kwargs: FakeClient())
+    monkeypatch.setattr(SERVICE, "_new_http_client", lambda client, timeout:
+                        (client, False) if client is not None else (FakeClient(), True))
     return log
 
 
@@ -894,7 +898,6 @@ def test_common_crawl_pending_candidate_resume_reuses_index_and_selects_content(
             if candidate_collection_id in request_url:
                 if time_slice_stage == "after_index" and not ControlledDeadline.stopped:
                     response = FakeResponse(_cc_index([cc_row]))
-                    ControlledDeadline.stopped = True
                     return response
                 return FakeResponse(_cc_index([cc_row]))
             return FakeResponse(b"")
@@ -910,7 +913,16 @@ def test_common_crawl_pending_candidate_resume_reuses_index_and_selects_content(
     log = _patch_httpx_client(monkeypatch, route)
     original_http_get = SERVICE._http_get
     range_expired = False
-    if time_slice_stage == "before_range":
+    if time_slice_stage == "after_index":
+        def expire_after_index(client: Any, request_url: str, **kwargs: Any) -> Any:
+            response = original_http_get(client, request_url, **kwargs)
+            if "index.commoncrawl.org" in request_url and candidate_collection_id in request_url:
+                # This fixture expires after a complete HTTP response, at
+                # the next business checkpoint where its index is persisted.
+                ControlledDeadline.stopped = True
+            return response
+        monkeypatch.setattr(SERVICE, "_http_get", expire_after_index)
+    elif time_slice_stage == "before_range":
         def expire_before_range(client: Any, request_url: str, **kwargs: Any) -> Any:
             nonlocal range_expired
             if "data.commoncrawl.org" in request_url and not range_expired:
@@ -1264,3 +1276,218 @@ def test_common_crawl_requires_verified_206_content_range(
     ]
     metadata_text = "\n".join(path.read_text(encoding="utf-8") for path in metadata_files if path.is_file())
     assert "unexpected_range_status:200" in metadata_text
+
+
+def test_cc_retry_after_wait_respects_remaining_slice_and_preserves_future_limit(tmp_path):
+    class Clock:
+        now = 1000.0
+        waits = []
+        def time(self): return self.now
+        def sleep(self, seconds): self.waits.append(seconds); self.now += seconds
+    clock = Clock()
+    deadline = SERVICE.Deadline(30, clock=clock.time, started=clock.now)
+    limiter = SERVICE.CCRateLimiter(state_dir=tmp_path, interval_seconds=1,
+                                   sleeper=clock.sleep, clock=clock.time)
+    limiter.path.write_text('8200\n')
+    client = type('NeverRequest', (), {'get': lambda *a, **k: pytest.fail('request after time slice')})()
+    with pytest.raises(SERVICE.TimeSliceExpired):
+        SERVICE._http_get(client, 'https://index.commoncrawl.org/test', params=None, headers={},
+                          timeout=60, deadline=deadline, limiter=limiter)
+    assert clock.waits == []
+    assert float(limiter.path.read_text()) == 8200
+    # An expired waiter must release the lock for other callers.
+    with limiter.path.open('r+') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_cc_http_timeout_shrinks_to_slice_and_real_minimum_interval_is_kept(tmp_path):
+    class Clock:
+        now = 1000.0
+        def time(self): return self.now
+        def sleep(self, seconds): self.now += seconds
+    clock = Clock()
+    timeouts, request_times = [], []
+    class Client:
+        def get(self, *args, **kw):
+            timeouts.append(kw['timeout']); request_times.append(clock.now)
+            return FakeResponse('{}', headers={'Retry-After': '7'})
+    limiter = SERVICE.CCRateLimiter(state_dir=tmp_path, interval_seconds=2,
+                                   sleeper=clock.sleep, clock=clock.time)
+    for _ in range(2):
+        deadline = SERVICE.Deadline(10, clock=clock.time, started=clock.now)
+        SERVICE._http_get(Client(), 'https://index.commoncrawl.org/test', params=None, headers={},
+                          timeout=60, deadline=deadline, limiter=limiter)
+    assert request_times == [1000, 1007]
+    assert timeouts == [10, 3]
+    assert float(limiter.path.read_text()) == 1014
+
+
+def test_cc_public_stdio_lock_wait_returns_resumable_slice_without_provider_request(tmp_path):
+    # Redirect only archive transport endpoints. The public dispatcher, limiter,
+    # receipt writer and cursor contract remain unchanged.
+    import http.server
+    import threading
+    from test_mcp_ocr_lifecycle_stdio import RPC
+    caller, case, output_file, artifact_dir = _case(tmp_path)
+    requests = []
+    slow = True
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_): pass
+        def do_GET(self):
+            requests.append(self.path)
+            if self.path.startswith('/collections') and slow:
+                time.sleep(2)
+            raw = b'[]'
+            self.send_response(200); self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            try:
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+    endpoint = f'http://127.0.0.1:{server.server_port}'
+    temporary = tmp_path / 'temp'; temporary.mkdir()
+    marker = tmp_path / 'slot-entered'
+    state_bytes = (case / 'workflow_state.json').read_bytes()
+    client = None
+    lock = None
+    try:
+        # First obtain a real public receipt stopped at the CC catalog. The
+        # lock-negative call resumes there, so its 0.15s budget is independent
+        # of Wayback transport startup and scheduling in the parallel suite.
+        client = _history_stdio_client(tmp_path, caller, endpoint, temporary, '1', marker)
+        response = _history_stdio_call(client, case, output_file, artifact_dir)
+        assert not response['result'].get('isError')
+        prior_bytes = output_file.read_bytes()
+        prior = json.loads(prior_bytes)
+        assert prior['next_cursor']['cc_collections_loaded'] is False
+        client.close(); client = None
+        slow = False
+        marker.unlink()
+        limiter = SERVICE.CCRateLimiter(state_dir=temporary / 'codex-web-history-rate')
+        lock = limiter.path.open('a+'); fcntl.flock(lock, fcntl.LOCK_EX)
+        client = _history_stdio_client(tmp_path, caller, endpoint, temporary, '0.15', marker)
+        before_requests = list(requests)
+        resumed = output_file.with_name('resumed.json')
+        pointer = {'result_file': str(output_file.relative_to(case)),
+                   'result_sha256': hashlib.sha256(prior_bytes).hexdigest()}
+        started = time.monotonic()
+        response = _history_stdio_call(client, case, resumed, artifact_dir, pointer)
+        assert time.monotonic() - started < 1
+        assert not response['result'].get('isError')
+        receipt = json.loads(resumed.read_text())
+        assert receipt['archive_status'] == 'incomplete'
+        assert receipt['coverage']['stop_reason'] == 'time_slice'
+        assert receipt['next_cursor'] is not None
+        assert marker.is_file(), 'the real lock-held CC slot must be entered'
+        assert requests == before_requests, 'lock wait must not issue a provider request'
+        assert output_file.read_bytes() == prior_bytes
+        assert (case / 'workflow_state.json').read_bytes() == state_bytes
+        client.close(); client = None
+        lock.close(); lock = None
+        client = _history_stdio_client(tmp_path, caller, endpoint, temporary, '2', marker)
+        resumed_pointer = {'result_file': str(resumed.relative_to(case)),
+                           'result_sha256': hashlib.sha256(resumed.read_bytes()).hexdigest()}
+        completed = output_file.with_name('completed.json')
+        response = _history_stdio_call(client, case, completed, artifact_dir, resumed_pointer)
+        assert not response['result'].get('isError')
+        assert json.loads(completed.read_text())['coverage']['complete'] is True
+        assert requests[-1].startswith('/collections')
+    finally:
+        if client is not None: client.close()
+        if lock is not None: lock.close()
+        server.shutdown(); server.server_close(); thread.join(2)
+
+
+def _history_stdio_client(tmp_path, caller, endpoint, temporary, seconds, marker=None):
+    from test_mcp_ocr_lifecycle_stdio import RPC
+    env = {k:v for k,v in os.environ.items() if k in {'PATH', 'LANG'}}
+    env.update(MCP_CALLER_WORKSPACE_ROOT=str(caller), TMPDIR=str(temporary),
+               WEB_HISTORY_TIME_SLICE_SECONDS=seconds, WEB_HISTORY_TIMEOUT_SECONDS='5',
+               WEB_HISTORY_CC_MIN_INTERVAL_SECONDS='0', PYTHONDONTWRITEBYTECODE='1')
+    wrapper = tmp_path / ('history_stdio_' + seconds + '.py')
+    source = ('import sys\nsys.path.insert(0,' + repr(str(ROOT / 'mcp_servers_mac')) + ')\n'
+              'import web_history.main as m\nm.WAYBACK_CDX_URL=' + repr(endpoint + '/wayback') + '\n'
+              'm.CC_COLLECTIONS_URL=' + repr(endpoint + '/collections') + '\n')
+    if marker is not None:
+        # Observe entry only; the real flock acquisition and deadline logic run.
+        source += ('import contextlib\nfrom pathlib import Path\noriginal=m.CCRateLimiter.slot\n'
+                   '@contextlib.contextmanager\ndef observed(self, **kwargs):\n'
+                   ' Path(' + repr(str(marker)) + ').write_text("entered")\n'
+                   ' with original(self, **kwargs): yield\nm.CCRateLimiter.slot=observed\n')
+    wrapper.write_text(source + 'm.main()\n')
+    return RPC([sys.executable, str(wrapper)], env)
+
+
+def _history_stdio_call(client, case, output, artifacts, pointer=None):
+    arguments = {'url': 'https://example.test/page', 'prior_art_cutoff_date': '20240101',
+                 'mode': 'find_pre_cutoff_version', 'workspace_root': str(case),
+                 'output_file': str(output), 'artifact_dir': str(artifacts)}
+    if pointer is not None: arguments['resume_from'] = pointer
+    client.send({'id': 2, 'method': 'tools/call', 'params': {
+        'name': 'check_web_history', 'arguments': arguments}})
+    response = client.receive(5)
+    assert response is not None, 'public history call timed out'
+    return response
+
+
+@pytest.mark.parametrize('slow_phase', ['body', 'headers', 'redirect'])
+def test_cc_public_stdio_absolute_http_slice_and_normal_resume(tmp_path, slow_phase):
+    import http.server
+    import threading
+    caller, case, output, artifacts = _case(tmp_path)
+    requests = []
+    slow = True
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_): pass
+        def do_GET(self):
+            requests.append(self.path)
+            collection = self.path.startswith('/collections') or self.path == '/redirect-target'
+            if slow and collection and slow_phase == 'redirect' and self.path != '/redirect-target':
+                self.send_response(302); self.send_header('Location', '/redirect-target')
+                self.send_header('Content-Length', '0'); self.end_headers(); return
+            if slow and collection and slow_phase in {'headers', 'redirect'}:
+                time.sleep(1.2)
+            raw = b'[]' + (b' ' * 14 if slow and collection and slow_phase == 'body' else b'')
+            self.send_response(200); self.send_header('Content-Length', str(len(raw))); self.end_headers()
+            try:
+                if slow and collection and slow_phase == 'body':
+                    for byte in raw:
+                        self.wfile.write(bytes([byte])); self.wfile.flush(); time.sleep(.06)
+                else: self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError): pass
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+    temporary = tmp_path / 'temp'; temporary.mkdir()
+    endpoint = f'http://127.0.0.1:{server.server_port}'
+    client = _history_stdio_client(tmp_path, caller, endpoint, temporary, '.5')
+    state_bytes = (case / 'workflow_state.json').read_bytes()
+    try:
+        started = time.monotonic()
+        response = _history_stdio_call(client, case, output, artifacts)
+        assert time.monotonic() - started < .9
+        assert not response['result'].get('isError')
+        receipt_bytes = output.read_bytes()
+        receipt = json.loads(receipt_bytes)
+        assert any(path.startswith('/collections') for path in requests)
+        assert receipt['archive_status'] == 'incomplete'
+        assert receipt['coverage']['complete'] is False
+        assert receipt['coverage']['stop_reason'] == 'time_slice'
+        assert receipt['next_cursor']['cc_collections_loaded'] is False
+        slow = False
+        pointer = {'result_file': str(output.relative_to(case)),
+                   'result_sha256': hashlib.sha256(receipt_bytes).hexdigest()}
+        completed = output.with_name('normal-resume.json')
+        response = _history_stdio_call(client, case, completed, artifacts, pointer)
+        assert not response['result'].get('isError')
+        normal = json.loads(completed.read_text())
+        assert normal['archive_status'] == 'no_match'
+        assert normal['coverage']['complete'] is True
+        assert normal['next_cursor'] is None
+        assert output.read_bytes() == receipt_bytes
+        assert all(hashlib.sha256((case/a['file']).read_bytes()).hexdigest() == a['sha256']
+                   for a in normal['artifacts'])
+        assert (case / 'workflow_state.json').read_bytes() == state_bytes
+    finally:
+        client.close(); server.shutdown(); server.server_close(); thread.join(2)

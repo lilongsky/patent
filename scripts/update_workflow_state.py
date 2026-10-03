@@ -93,6 +93,7 @@ REPLY_ROUND_IDENTITY_FIELDS = frozenset({
     "input_manifest_snapshot_file", "oa_task_info_file", "oa_task_info_sha256",
     "oa_task_info_snapshot_file", "oa_citations_file", "oa_citations_sha256",
     "oa_citations_snapshot_file",
+    "full_review_handoff",
 })
 REPLY_ATTEMPT_METADATA_FIELDS = frozenset({
     "result_sha256",
@@ -1222,10 +1223,24 @@ def validate_runtime_binding_transition(
             continue
         projected_matches = projected_attempts.get(key, [])
         if len(projected_matches) != 1:
+            if "reply_fetch_context" in attempts[0]:
+                raise ValueError(f"task attempt {key!r}: Reply Fetch registration is immutable")
             if "input_origin" in attempts[0]:
                 raise ValueError(f"task attempt {key!r}: input_origin is immutable")
             continue
         before, after = attempts[0], projected_matches[0]
+        if "reply_fetch_context" in before or "reply_fetch_context" in after:
+            for field in ("reply_fetch_context", "reply_round_id", "input_files", "attempt_dir", "output_file", "fulltext_output_file", "mode", "contract_version"):
+                if before.get(field) != after.get(field) or (field in before) != (field in after):
+                    raise ValueError(f"task attempt {key!r}: Reply Fetch {field} is immutable")
+            task_before = original_tasks.get(key[0]) if isinstance(original_tasks, dict) else None
+            task_after = projected_tasks.get(key[0]) if isinstance(projected_tasks, dict) else None
+            if not isinstance(task_before, dict) or not isinstance(task_after, dict) or any(task_before.get(field) != task_after.get(field) for field in ("agent", "mode", "reply_round_id")):
+                raise ValueError(f"task attempt {key!r}: Reply Fetch task identity is immutable")
+            old_markers = [item for item in original.get("running_tasks", []) if isinstance(item, dict) and (item.get("task_key"), item.get("attempt_id")) == key]
+            new_markers = [item for item in projected.get("running_tasks", []) if isinstance(item, dict) and (item.get("task_key"), item.get("attempt_id")) == key]
+            if len(old_markers) == len(new_markers) == 1 and old_markers[0].get("input_files") != new_markers[0].get("input_files"):
+                raise ValueError(f"task attempt {key!r}: Reply Fetch running input_files is immutable")
         for field in HISTORY_DISPATCH_FIELDS:
             if field in before and after.get(field) != before.get(field):
                 raise ValueError(f"task attempt {key!r}: {field} is immutable")
