@@ -19,7 +19,7 @@ python3 scripts/prepare_reply_inputs.py \
   --expected-revision <revision>
 ```
 
-命令返回的 `manifest` 和新 `revision` 是后续 `case-document` 登记的唯一输入。首次导入必须带齐必需角色；补件或替换材料时，用相同案件、回案轮次和完整角色参数再次运行，命令会为新内容生成新 manifest，并以返回的最新 `revision` 继续。只补充缺失角色时可保留已通过的角色，但仍须传入该轮已确定的 manifest 输入集合；不得复用旧 revision。若声明本次未修改权利要求，使用 `--input "unchanged_declaration=<absolute_unchanged_declaration>"`，并同时传入 `--registered-current-claims <absolute_selected_current_claims> --registered-current-claims-sha256 <sha256>`；该文件必须是 state 中已核验的 selected current-claims 正规化文件。
+命令返回的 `manifest` 和新 `revision` 是后续 `case-document` 登记的唯一输入。首次导入必须带齐必需角色；补件或替换材料时，用相同案件、回案轮次和完整角色参数再次运行，命令会为新内容生成新 manifest，并以返回的最新 `revision` 继续。只补充缺失角色时可保留已通过的角色，但仍须传入该轮已确定的 manifest 输入集合；不得复用旧 revision。若声明本次未修改权利要求，使用 `--input "unchanged_declaration=<absolute_unchanged_declaration>"`，并同时传入 `--registered-current-claims <absolute_selected_current_claims> --registered-current-claims-sha256 <sha256>`；该文件必须是同案较早轮次已核验、selected 的权威 current_claims 或 amended_claims 正规化文件。
 
 它只接受普通文件；PDF 必须有 `%PDF-` magic，并按 SHA-256 复制到：
 
@@ -30,7 +30,7 @@ python3 scripts/prepare_reply_inputs.py \
 - 修改后权利要求书；或
 - "本次未修改"声明加上 state 中已核验、明确指定的当前完整权利要求。
 
-后者只可用 `--registered-current-claims` 加 `--registered-current-claims-sha256` 复用既有 completed+selected `case-document:oa_NN:current_claims` 的同一正规化文件；任意案卷内文件或 failed/unselected 产物都不是 `case_verified`。后者缺失时停止要求上传，不能退回原始文本或从通知书重构 claims。原始申请可为公开文本，也可为原始权利要求书加说明书（附图、摘要、摘要附图可补充）；同时提供公开文本和原始分件时，以原始分件为准，实质冲突停止。
+后者只可用 `--registered-current-claims` 加 `--registered-current-claims-sha256` 复用同案较早轮次 completed+selected 的权威 `current_claims` 或 `amended_claims` 正规化文件；manifest 冻结原 source role、task/attempt、result 与正规化文件哈希；任意案卷内文件或 failed/unselected 产物都不是 `case_verified`。后者缺失时停止要求上传，不能退回原始文本或从通知书重构 claims。原始申请可为公开文本，也可为原始权利要求书加说明书（附图、摘要、摘要附图可补充）；同时提供公开文本和原始分件时，以原始分件为准，实质冲突停止。
 
 正式案件的案卷材料由该工具正常导入并复制为不可变输入；`--dry-run` 只用于本地预览输入门，不替代正式导入，也不改变案件 state。输入不全、错案、身份不符或不可读时，只请求缺失或不合格角色的精确补件；通过的材料仍不得写入现有技术集合。
 
@@ -56,7 +56,7 @@ case document 绝不进入 `documents`、D1/D2、prior-art 或普通检索轮次
      --expected-revision <revision>
    ```
 
-   只接受该命令返回的 `oa_citations_file`、`oa_citations_sha256`、快照和有序引用行。对每一行公开号登记一个独立的 `comparative_docs` Fetch attempt，传入 `input_origin: "user_publication_id"`、`batch_id: null`、`d_result_file: null`；每个 Fetch 只能选中成功且完整的 Markdown result/fulltext pointer。Fetch 的登记、runtime bind、结果选择和后续状态写入都必须使用上一步返回的最新 revision。所有引用 Fetch 完成并 selected 后才可进入下一步。
+   只接受该命令返回的 `oa_citations_file`、`oa_citations_sha256`、快照和有序引用行。对每一行公开号登记一个独立的 `comparative_docs` Fetch attempt，传入 `input_origin: "user_publication_id"`、`batch_id: null`、`d_result_file: null`；每个 Fetch 只能选中成功且完整的 Markdown result/fulltext pointer。Fetch 的登记、runtime bind、结果选择和后续状态写入都必须使用上一步返回的最新 revision。可向 `start_fetch_attempt.py` 传入 `--reply-round-id oa_<notice_round>_reply`，使其冻结本轮 OA 正规化文本、citation table 与哈希作为身份来源；登记的引用 Fetch 固定使用 contract 6，包括根 state 为 v7 的案件。独立回案不需要根 task_info。所有引用 Fetch 完成并 selected 后才可进入下一步。
 3. 启动并选择 `amendment-review:oa_<notice_round>`，随后启动并选择 `reply-review-precheck:oa_<notice_round>`。两阶段沿用各自的 `start_reply_stage_attempt.py`、`--verify`、claim anchor 和候选门；每次状态变更都刷新 revision。
 4. precheck selected 且 route 需要证据重审时，运行：
 
@@ -67,7 +67,7 @@ case document 绝不进入 `documents`、D1/D2、prior-art 或普通检索轮次
      --expected-revision <revision>
    ```
 
-   轮次 task_info 只能由该 helper 从 selected claims、claim anchor 和 amendment-review 结果构建并登记；不要覆盖根 `task_info.json`。使用返回的新 revision 后，按 route 依次启动 `reply-feature`、每个 citation-bound `reply-compare` 和 `reply-judge`，或仅启动 `reply-judge`；不得在 task_info 登记前启动 recheck。
+   轮次 task_info 只能由该 helper 从 selected claims、claim anchor 和 amendment-review 结果构建并登记；独立回案从精确 selected 原始公开文本或说明书取得带来源的书目信息，无法核实的标题、公开号和日期保留 null，日期边界标为 blocked；不要覆盖根 `task_info.json`。使用返回的新 revision 后，按 route 依次启动 `reply-feature`、每个 citation-bound `reply-compare` 和 `reply-judge`，或仅启动 `reply-judge`；不得在 task_info 登记前启动 recheck。
 5. recheck 完成并 selected 后启动并选择 `reply-review:oa_<notice_round>` final，最后启动并选择 `reply:oa_<notice_round>`。reply 只读取 selected 结构化结果；候选门通过后再运行工作流校验。每一步都把上一状态事务返回的 revision 传入下一步。
 
 根 `feature`、根 `compare` 和根 `judge` 是可选复用资料，不是回案的启动前置条件。存在根 selected feature/compare 时，只有在 task、attempt、身份、路径、SHA-256 与本轮 citation table 完全相符时才可严格复用；缺少根 Judge 或根链不完整时，precheck 直接选择从轮次 task_info 和上述精确 Fetch artifacts 建立 `reply-feature → reply-compare → reply-judge` 的 route。不得运行新的根 Judge 来生成 OA 的 D1/D2，也不得用其他根检索文献替换或扩大 citation table 的集合。
@@ -141,3 +141,18 @@ case document 绝不进入 `documents`、D1/D2、prior-art 或普通检索轮次
 正式答复使用普通文本 `对申请人意见的答复`、`申请人认为：`、`对此，审查员答复如下：`。申请人摘要编号和 `针对（n）` 都须按原顺序一一对应；仅包含独立主张的单项才可拆分。所有输出不得写申请人意见正确、成立或具有说服力。mixed 固定 draft，所有 review-note/克服点都在其对应位置写 `【复核注：……】`，不写"综上"；overcome 只从既有审查证据或理由不足表达。所有输出不得有首页表格、Markdown 表格、Markdown 重标题、Word 或 PDF。
 
 每次选择或写出回复后运行 `scripts/validate_workflow_contract.py --task "{workspace_root}"`。校验不通过不得选择 reply attempt。启动 `amendment-review`、`reply-review-precheck`、`reply-review` 或 `reply` 时，先由 `scripts/start_reply_stage_attempt.py` 完整校验前置状态、selected pointers/evidence 和递增 ID，原子登记 running marker 后创建精确 attempt 目录；`claim_anchor.py` 成功后必须用同一 helper 的 `--bind-claim-anchor --expected-revision` 原子同步 attempt 与 marker metadata；每个 agent 调用前再 `--verify`，异常只能 `--interrupt`。不得手写 running marker、mkdir、追认孤立目录或删除历史 attempts。
+
+## 全量复审后的受检交接
+
+`awaiting_full_review` 禁止直接改 status、重建轮次 task_info 或启动下游阶段。用户确认完整审查且同案同权利要求的 contract-7 主审查完成后，协调者执行：
+
+```text
+python3 scripts/resume_reply_full_review.py \
+  --workspace-root "<reply_workspace_root>" \
+  --round-id "oa_<notice_round>_reply" \
+  --expected-revision <revision> \
+  --full-review-workspace "<exact_completed_review_workspace>" \
+  --user-confirmation "<explicit_user_confirmation>"
+```
+
+入口校验完成门、必需材料义务、申请身份和当前权威 claims，再冻结原 checkpoint、完整审查 state 与所消费的 Feature/Compare/Judge/Report 文件。返回 `input_ready` 与新 revision 后，按正常顺序从新 amendment-review attempt 启动；原 selected 结果、attempt 历史和旧输出 bytes 保留；交接后的新 task_info 使用 `reply_rounds/<round_id>/full_review_task_info/<sha256>.json`，保留旧固定路径文件。新尝试将冻结的完整审查输入交给 agent。不能用该命令追认未完成审查或替代用户确认。

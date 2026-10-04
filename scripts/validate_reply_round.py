@@ -43,6 +43,10 @@ REPLY_EVIDENCE_SPEC = importlib.util.spec_from_file_location("reply_evidence", R
 assert REPLY_EVIDENCE_SPEC and REPLY_EVIDENCE_SPEC.loader
 REPLY_EVIDENCE = importlib.util.module_from_spec(REPLY_EVIDENCE_SPEC)
 REPLY_EVIDENCE_SPEC.loader.exec_module(REPLY_EVIDENCE)
+LEGAL_VERDICTS_SPEC = importlib.util.spec_from_file_location("reply_legal_verdicts", ROOT / "scripts/legal_verdicts.py")
+assert LEGAL_VERDICTS_SPEC and LEGAL_VERDICTS_SPEC.loader
+LEGAL_VERDICTS = importlib.util.module_from_spec(LEGAL_VERDICTS_SPEC)
+LEGAL_VERDICTS_SPEC.loader.exec_module(LEGAL_VERDICTS)
 
 normalize_application_number = FETCH_VALIDATOR.normalize_application_number
 application_numbers_equal = FETCH_VALIDATOR.application_numbers_equal
@@ -113,6 +117,94 @@ COMMON_KNOWLEDGE_STATUSES = {
     "requires_full_review",
 }
 ORDINARY_COMMON_KNOWLEDGE_STATUSES = COMMON_KNOWLEDGE_STATUSES - {"presumed_established"}
+REPLY_LEGAL_FIELDS = {"claims_allowable", "rejection_type", "claim_results", "office_action_reasoning", "novelty_conclusion", "inventive_step_conclusion"}
+_WORKFLOW_SEMANTICS = None
+
+
+def _workflow_semantics():
+    # Load at validation time: the workflow validator itself imports this
+    # module for Reply routes, so an eager import would create a cycle.
+    global _WORKFLOW_SEMANTICS
+    if _WORKFLOW_SEMANTICS is None:
+        spec = importlib.util.spec_from_file_location("reply_shared_semantics", ROOT / "scripts/validate_workflow_contract.py")
+        assert spec and spec.loader
+        _WORKFLOW_SEMANTICS = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_WORKFLOW_SEMANTICS)
+    return _WORKFLOW_SEMANTICS
+
+
+def validate_reply_feature_semantics(path: Path, result: dict, task_info: dict, errors: list[str]) -> None:
+    _workflow_semantics().validate_feature_result(path, result, errors)
+    _workflow_semantics().validate_claim_feature_semantics(path, result, task_info, errors)
+
+
+def validate_reply_compare_semantics(task_dir: Path, path: Path, feature: object, result: dict, fetched: dict, errors: list[str]) -> None:
+    fulltext_path = resolve_under(task_dir, fetched.get("file"), f"{path}: selected fulltext", errors)
+    fulltext = None
+    if fulltext_path is not None:
+        try:
+            snapshot = _read_path(fulltext_path, "selected Fetch fulltext")
+            require(snapshot.digest == fetched.get("sha256"), f"{path}: selected Fetch fulltext changed bytes", errors)
+            fulltext = SECURITY.decode_text(snapshot, "selected Fetch fulltext")
+        except SECURITY.SecurityError as exc:
+            errors.append(f"{path}: {exc}")
+    _workflow_semantics().validate_compare_feature_evidence(path, feature, result.get("feature_matrix"), fulltext, errors)
+
+
+def validate_judge_only_reused_semantics(task_dir: Path, state: dict, feature: dict, feature_path: Path, compares: list, errors: list[str]) -> None:
+    """A new reuse request needs original claims and source quotations as proof."""
+    info_path = resolve_under(task_dir, feature.get("task_info_file"), "judge-only original Feature task_info", errors)
+    if info_path is None:
+        return
+    try:
+        snapshot = _read_path(info_path, "judge-only original Feature task_info")
+        require(snapshot.digest == feature.get("task_info_sha256"), "judge-only original Feature task_info hash mismatch; full rerun required", errors)
+        original_info = SECURITY.parse_json(snapshot, "judge-only original Feature task_info")
+        require(isinstance(original_info, dict) and sha256_json(original_info.get("claims")) == feature.get("claims_sha256"), "judge-only original Feature claims hash mismatch; full rerun required", errors)
+    except SECURITY.SecurityError as exc:
+        errors.append(str(exc))
+        return
+    if not isinstance(original_info, dict):
+        return
+    validate_reply_feature_semantics(feature_path, feature, original_info, errors)
+    fetches = selected_fetch_fulltexts(task_dir, state, errors)
+    for compare, compare_path, _digest in compares:
+        fetched = fetches.get(compare.get("doc_id"))
+        require(isinstance(fetched, dict), f"{compare_path}: judge-only Compare needs selected Fetch evidence", errors)
+        if isinstance(fetched, dict):
+            require(compare.get("selected_fulltext_file") == fetched["file"] and compare.get("selected_fulltext_sha256") == fetched["sha256"], f"{compare_path}: judge-only Compare source path/hash mismatch", errors)
+            validate_reply_compare_semantics(task_dir, compare_path, feature, compare, fetched, errors)
+
+
+def validate_reply_legal_conclusions(result: dict, path: Path, claims: object, errors: list[str], *, compare_doc_ids: set[str] | None = None) -> None:
+    require(REPLY_LEGAL_FIELDS <= set(result), f"{path}: Reply Judge requires complete legal conclusions", errors)
+    for field in ("office_action_reasoning", "novelty_conclusion", "inventive_step_conclusion"):
+        require(isinstance(result.get(field), str) and bool(result[field].strip()), f"{path}: {field} must be non-empty", errors)
+    rows = result.get("claim_results")
+    expected = [claim.get("claim_number") for claim in claims if isinstance(claim, dict)] if isinstance(claims, list) else []
+    require(bool(expected) and isinstance(rows, list) and [row.get("claim_number") for row in rows if isinstance(row, dict)] == expected, f"{path}: claim_results must cover current claims in order exactly once", errors)
+    allowable = []
+    types = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            errors.append(f"{path}: claim_result must be an object")
+            continue
+        value, rejection = row.get("claims_allowable"), row.get("rejection_type")
+        require(type(value) is bool or value is None, f"{path}: claim_result claims_allowable must be boolean or null", errors)
+        rejection_valid = isinstance(rejection, str) or rejection is None
+        require(rejection_valid and rejection in {"novelty", "inventive_step", "no_prior_art", "none", None}, f"{path}: claim_result rejection_type is invalid", errors)
+        require(rejection_valid and ((value is False and rejection in {"novelty", "inventive_step"}) or (value is True and rejection in {"none", "no_prior_art"}) or (value is None and rejection is None)), f"{path}: claim_result legal conclusion is inconsistent", errors)
+        docs = row.get("compare_doc_ids")
+        require(isinstance(docs, list) and all(isinstance(item, str) for item in docs) and len(docs) == len(set(docs)), f"{path}: claim_result compare_doc_ids are required", errors)
+        if isinstance(docs, list) and all(isinstance(item, str) for item in docs) and compare_doc_ids is not None:
+            require(set(docs) <= compare_doc_ids, f"{path}: claim_result contains unselected Compare document", errors)
+        if value is False:
+            require(bool(docs), f"{path}: rejected claim requires selected Compare evidence", errors)
+        allowable.append(value)
+        types.append(rejection)
+    aggregate = False if False in allowable else None if None in allowable else True
+    rejection = "novelty" if "novelty" in types else "inventive_step" if "inventive_step" in types else None if None in types else "no_prior_art" if types and all(item == "no_prior_art" for item in types) else "none"
+    require(result.get("claims_allowable") is aggregate and result.get("rejection_type") == rejection, f"{path}: aggregate legal conclusion disagrees with claim_results", errors)
 ROUND_FIELDS = {
     "notice_round", "application_number", "status", "input_manifest_file", "input_manifest_sha256",
     "input_manifest_snapshot_file",
@@ -120,7 +212,7 @@ ROUND_FIELDS = {
     "selected_amendment_review", "selected_reply_precheck", "selected_reply_review", "selected_reply",
     "oa_task_info_file", "oa_task_info_sha256", "oa_task_info_snapshot_file",
     "oa_citations_file", "oa_citations_sha256", "oa_citations_snapshot_file",
-    "selected_evidence_recheck",
+    "selected_evidence_recheck", "full_review_handoff",
 }
 TASK_INFO_FIELDS = {
     "task_id", "publication_number", "patent_title", "claims", "abstract",
@@ -1793,7 +1885,7 @@ def validate_selected_case_documents(
 def validate_current_claims_origin(
     task_dir: Path, state: dict, round_id: str, manifest: dict, errors: list[str]
 ) -> None:
-    """A new unchanged manifest may only copy a prior selected current-claims artifact."""
+    """Reuse only a prior selected authoritative claims artifact from this case."""
     task_dir = task_dir.resolve()
     entries = {
         entry.get("role"): entry
@@ -1804,6 +1896,7 @@ def validate_current_claims_origin(
     if not isinstance(current, dict):
         return
     origin = current.get("verified_case_document")
+    source_role = origin.get("source_role", "current_claims") if isinstance(origin, dict) else None
     require(
         isinstance(origin, dict)
         and isinstance(origin.get("reply_round_id"), str)
@@ -1816,6 +1909,9 @@ def validate_current_claims_origin(
         errors,
     )
     if not isinstance(origin, dict):
+        return
+    require(source_role in {"current_claims", "amended_claims"}, f"{task_dir}: current_claims origin source_role is invalid", errors)
+    if source_role not in {"current_claims", "amended_claims"}:
         return
     origin_round_id = origin.get("reply_round_id")
     rounds = state.get("reply_rounds") if isinstance(state.get("reply_rounds"), dict) else {}
@@ -1853,8 +1949,8 @@ def validate_current_claims_origin(
         task_dir, state, origin_round_id, origin_state, origin_manifest, require_all=False, errors=origin_errors
     )
     pointers = origin_state.get("selected_case_documents")
-    pointer = pointers.get("current_claims") if isinstance(pointers, dict) else None
-    expected = normalized.get("current_claims")
+    pointer = pointers.get(source_role) if isinstance(pointers, dict) else None
+    expected = normalized.get(source_role)
     if origin_errors:
         errors.extend(origin_errors)
     require(not origin_errors, f"{task_dir}: current_claims origin selected case-document is invalid", errors)
@@ -1878,6 +1974,8 @@ def validate_current_claims_origin(
         f"{task_dir}: current_claims origin must exactly match the prior selected normalized file and SHA-256",
         errors,
     )
+    if "source_role" in origin or "result_sha256" in origin:
+        require(isinstance(pointer, dict) and valid_hash(origin.get("result_sha256")) and origin.get("result_sha256") == pointer.get("result_sha256"), f"{task_dir}: current_claims origin result_sha256 must match the selected source result", errors)
     require(
         origin_file is not None and origin_read is not None,
         f"{task_dir}: current_claims origin file SHA-256 mismatch",
@@ -1908,6 +2006,16 @@ def validate_material_task_info(
         )
         return None, None
     expected = f"reply_rounds/{round_id}/oa_{round_id[3:5]}_task_info.json"
+    handoff = round_state.get("full_review_handoff")
+    if handoff is not None:
+        spec = importlib.util.spec_from_file_location("reply_task_info_path_handoff", ROOT / "scripts/resume_reply_full_review.py")
+        assert spec and spec.loader
+        bridge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bridge)
+        handoff_errors = bridge.validate_frozen_handoff(task_dir, handoff)
+        errors.extend(handoff_errors)
+        if not handoff_errors:
+            expected = f"reply_rounds/{round_id}/full_review_task_info/{sha_field}.json"
     require(path_field == expected, f"reply_rounds[{round_id!r}]: evidence recheck requires {expected}", errors)
     require(valid_hash(sha_field), f"reply_rounds[{round_id!r}]: oa_task_info_sha256 must be SHA-256", errors)
     path = resolve_under(task_dir, path_field, f"reply_rounds[{round_id!r}]: oa_task_info_file", errors)
@@ -1991,6 +2099,7 @@ def selected_fetch_fulltexts(task_dir: Path, state: dict, errors: list[str]) -> 
             result, mode, task_key, attempt_id,
             result.get("file_path") if isinstance(result.get("file_path"), str) else None,
             task_dir, result_path,
+            registered_attempt=attempt, workflow_state=state,
         )
         errors.extend(f"{result_path}: fetch {error}" for error in fetch_errors)
         require(result.get("task_key") == task_key and result.get("attempt_id") == attempt_id, f"{result_path}: selected fetch identity mismatch", errors)
@@ -2207,6 +2316,8 @@ def selected_evidence_files(
     payloads: dict[str, dict] | None = None,
     owner_paths: set[str] | None = None,
     require_root_snapshots: bool = False,
+    include_root: bool = True,
+    frozen_history: dict[str, dict] | None = None,
 ) -> set[str]:
     """Return only selected, hashed compare/judge results bound to allowed literature."""
     tasks = state.get("tasks")
@@ -2228,6 +2339,8 @@ def selected_evidence_files(
         if not isinstance(task_key, str) or not isinstance(task, dict) or task.get("agent") not in {"compare", "judge"}:
             continue
         task_round = task.get("reply_round_id")
+        if not include_root and task_round is None:
+            continue
         if round_id is not None:
             if task_key.startswith("reply-") and task_round != round_id:
                 errors.append(f"selected evidence {task_key}: reply task is not bound to {round_id}")
@@ -2241,6 +2354,11 @@ def selected_evidence_files(
         attempts = task.get("attempts")
         attempt = unique_attempt(attempts, attempt_id, f"selected evidence {task_key}", errors)
         if not isinstance(attempt, dict) or attempt.get("status") not in {"completed", "late_completed"}:
+            continue
+        prior = frozen_history.get(task_key) if isinstance(frozen_history, dict) else None
+        if isinstance(prior, dict) and all(attempt.get(field) == prior.get(field) for field in ("attempt_id", "result_sha256", "output_file", "attempt_dir")) and _selected_reply_evidence_pointer(state, round_id, task_key, attempt_id) is None:
+            # This exact result was validated against the immutable prior
+            # checkpoint. It is not a member of the new current analysis.
             continue
         result_label = f"selected evidence {task_key}"
         try:
@@ -2721,6 +2839,7 @@ def validate_evidence_recheck(
     errors: list[str],
 ) -> tuple[bool, set[str]]:
     start = len(errors)
+    semantic_contract = reply_semantics_required(state, round_id, round_state)
     pointer = round_state.get("selected_evidence_recheck")
     require(isinstance(pointer, dict), f"reply_rounds[{round_id!r}]: material amendment requires selected_evidence_recheck", errors)
     if not isinstance(pointer, dict) or task_info_path is None or task_info is None:
@@ -2836,6 +2955,8 @@ def validate_evidence_recheck(
             errors,
             require_snapshot=True,
         )
+        if semantic_contract and isinstance(feature, dict) and feature_path is not None:
+            validate_judge_only_reused_semantics(task_dir, state, feature, feature_path, compares, errors)
         compare_files = [str(path.relative_to(task_dir)) for _result, path, _result_hash in compares]
         compare_hashes = [result_hash for _result, _path, result_hash in compares]
         all_root_compares = selected_root_all_compares(
@@ -2881,6 +3002,7 @@ def validate_evidence_recheck(
                 validate_reply_judge_result(
                     task_dir, judge, judge_path, round_state, precheck, precheck_path, errors,
                     allowed_evidence=evidence_registry,
+                    semantic_contract=semantic_contract,
                 )
             require(feature_path is not None and judge.get("feature_result_file") == str(feature_path.relative_to(task_dir)), f"{judge_path}: feature_result_file must reuse selected root feature", errors)
             require(valid_hash(feature_hash) and judge.get("feature_result_sha256") == feature_hash, f"{judge_path}: feature_result_sha256 mismatch", errors)
@@ -2915,6 +3037,8 @@ def validate_evidence_recheck(
     )
     if feature is not None and feature_path is not None:
         validate_recheck_metadata(task_dir, feature, feature_path, task_info_path, task_info_sha256, claims_sha256, errors)
+        if semantic_contract:
+            validate_reply_feature_semantics(feature_path, feature, task_info, errors)
     fetches = selected_fetch_fulltexts(task_dir, state, errors)
     compare_pointers = pointer.get("compares")
     require(isinstance(compare_pointers, list) and len(compare_pointers) == len(doc_ids or []), f"reply_rounds[{round_id!r}]: recheck needs one compare per existing D1/D2", errors)
@@ -2937,7 +3061,10 @@ def validate_evidence_recheck(
         require(valid_hash(feature_hash) and result.get("feature_result_sha256") == feature_hash, f"{path}: feature_result_sha256 mismatch", errors)
         require(result.get("selected_fulltext_file") == fetched["file"], f"{path}: selected_fulltext_file must use selected fetch artifact", errors)
         require(result.get("selected_fulltext_sha256") == fetched["sha256"], f"{path}: selected_fulltext_sha256 mismatch", errors)
-        validate_feature_matrix(feature, result.get("feature_matrix"), path, errors)
+        if semantic_contract:
+            validate_reply_compare_semantics(task_dir, path, feature, result, fetched, errors)
+        else:
+            validate_feature_matrix(feature, result.get("feature_matrix"), path, errors)
         compare_files.append(str(path.relative_to(task_dir)))
         compare_hashes.append(compare_hash)
         compare_payloads[str(path.relative_to(task_dir))] = result
@@ -2971,6 +3098,7 @@ def validate_evidence_recheck(
             validate_reply_judge_result(
                 task_dir, judge, judge_path, round_state, precheck, precheck_path, errors,
                 allowed_evidence=evidence_registry,
+                semantic_contract=semantic_contract,
             )
         require(judge.get("feature_result_file") == str(feature_path.relative_to(task_dir)) if feature_path else False, f"{judge_path}: feature_result_file mismatch", errors)
         require(valid_hash(feature_hash) and judge.get("feature_result_sha256") == feature_hash, f"{judge_path}: feature_result_sha256 mismatch", errors)
@@ -3292,8 +3420,37 @@ def validate_reply_judge_result(
     errors: list[str],
     *,
     allowed_evidence: dict[str, tuple[Path, str, set[str]]] | None,
+    semantic_contract: bool = True,
 ) -> dict[str, str]:
     """Validate the only judge path allowed to use the Reply V1 exception."""
+    citation_fields = ("oa_citations_file", "oa_citations_sha256")
+    # Legacy rounds without a registered citation table retain their original
+    # root-document contract. A registered table is an exact Judge dependency.
+    if any(result.get(field) is not None for field in citation_fields) or (semantic_contract and any(round_state.get(field) is not None for field in citation_fields)):
+        for field in citation_fields:
+            require(
+                result.get(field) == round_state.get(field)
+                and isinstance(round_state.get(field), str)
+                and (field != "oa_citations_sha256" or valid_hash(result.get(field))),
+                f"{path}: {field} must exactly match selected OA citations",
+                errors,
+            )
+        _selected_snapshot(
+            task_dir, round_state, "oa_citations_file", round_state.get("oa_citations_sha256"),
+            f"{path}: selected OA citations", errors,
+        )
+    task_info_path = resolve_under(task_dir, round_state.get("oa_task_info_file"), f"{path}: Reply Judge claims", errors)
+    task_info = load_json(task_info_path, errors, "Reply Judge task info") if task_info_path is not None else None
+    compare_ids: set[str] = set()
+    for relative in result.get("compare_result_files", []) if isinstance(result.get("compare_result_files"), list) else []:
+        if not isinstance(relative, str):
+            continue
+        compare_path = resolve_under(task_dir, relative, f"{path}: Reply Judge Compare", errors)
+        compare = load_json(compare_path, errors, "Reply Judge Compare") if compare_path is not None else None
+        if isinstance(compare, dict) and isinstance(compare.get("doc_id"), str):
+            compare_ids.add(compare["doc_id"])
+    if semantic_contract:
+        validate_reply_legal_conclusions(result, path, task_info.get("claims") if isinstance(task_info, dict) else None, errors, compare_doc_ids=compare_ids)
     basis_ids = validate_precheck_binding(
         task_dir, result, path, round_state, precheck, precheck_path, errors
     )
@@ -3706,8 +3863,109 @@ def validate_reply_review(
     return outcome if outcome in OUTCOMES else None
 
 
+def derive_reply_legal_projection(judge: dict) -> list[str]:
+    labels = {
+        "novelty": "维持新颖性审查意见",
+        "inventive_step": "维持创造性审查意见",
+        "none": "现有证据不足以维持新颖性或创造性审查意见",
+        "no_prior_art": "现有证据不足以维持新颖性或创造性审查意见",
+        None: "尚不能作出确定法律结论",
+    }
+    return [f"权利要求{row['claim_number']}：{labels[row.get('rejection_type')]}。" for row in judge.get("claim_results", []) if isinstance(row, dict) and type(row.get("claim_number")) is int and row.get("rejection_type") in labels]
+
+
+def reply_semantics_required(state: dict, round_id: str, round_state: dict) -> bool:
+    """Keep registered historical terminal bytes on their original contract."""
+    if round_state.get("status") not in {"completed", "drafted", "awaiting_full_review"}:
+        return True
+    for task in state.get("tasks", {}).values():
+        if not isinstance(task, dict) or task.get("reply_round_id") != round_id:
+            continue
+        selected = task.get("selected_attempt")
+        attempts = task.get("attempts")
+        if isinstance(attempts, list) and any(isinstance(attempt, dict) and attempt.get("attempt_id") == selected and attempt.get("reply_semantic_contract_version") == 1 for attempt in attempts):
+            return True
+    return False
+
+
+def validate_frozen_reply_history(task_dir: Path, state: dict, round_id: str, round_state: dict, errors: list[str]) -> dict[str, dict]:
+    """Validate the preserved old chain using only its frozen checkpoint inputs."""
+    handoff = round_state.get("full_review_handoff")
+    if not isinstance(handoff, dict):
+        return {}
+    start = len(errors)
+    checkpoint_path = resolve_under(task_dir, handoff.get("checkpoint_snapshot_file"), "full-review prior checkpoint", errors)
+    checkpoint = load_json(checkpoint_path, errors, "full-review prior checkpoint") if checkpoint_path else None
+    prior = handoff.get("prior_task_selections")
+    require(isinstance(prior, dict), f"{round_id}: full-review prior_task_selections must be an object", errors)
+    if not isinstance(checkpoint, dict) or not isinstance(prior, dict):
+        return {}
+    historical = json.loads(json.dumps(state))
+    historical["reply_rounds"][round_id] = checkpoint
+    for key, binding in prior.items():
+        task = historical.get("tasks", {}).get(key)
+        require(isinstance(binding, dict) and isinstance(task, dict) and task.get("reply_round_id") == round_id, f"{round_id}: frozen prior task identity changed", errors)
+        if not isinstance(binding, dict) or not isinstance(task, dict):
+            continue
+        attempt = unique_attempt(task.get("attempts"), binding.get("attempt_id"), f"{round_id}: frozen prior {key}", errors)
+        require(isinstance(attempt, dict) and attempt.get("status") in {"completed", "late_completed"}, f"{round_id}: frozen prior {key} is not terminal", errors)
+        if not isinstance(attempt, dict):
+            continue
+        require(all(attempt.get(field) == binding.get(field) for field in ("attempt_id", "result_sha256", "output_file", "attempt_dir")), f"{round_id}: frozen prior {key} registration changed", errors)
+        output = resolve_under(task_dir, binding.get("output_file"), f"{round_id}: frozen prior {key} output", errors)
+        if output is not None:
+            validate_result_hash(output, binding.get("result_sha256"), f"{round_id}: frozen prior {key}", errors)
+        task.update(selected_attempt=binding.get("attempt_id"), status="completed")
+    if len(errors) != start:
+        return {}
+    amendment, amendment_path = selected_json(task_dir, historical, checkpoint, "selected_amendment_review", "amendment-review", checkpoint.get("notice_round"), errors)
+    if not isinstance(amendment, dict) or amendment_path is None:
+        return {}
+    pointer = checkpoint.get("selected_evidence_recheck")
+    if isinstance(pointer, dict):
+        task_info, task_info_path = validate_material_task_info(task_dir, round_id, checkpoint, amendment, errors, required=True)
+        validate_evidence_recheck(task_dir, historical, round_id, checkpoint, amendment, task_info_path, task_info, errors)
+        evidence_pointers = [pointer.get("feature"), pointer.get("judge"), *(pointer.get("compares") or [])]
+        for selected in evidence_pointers:
+            if not isinstance(selected, dict):
+                continue
+            binding = prior.get(selected.get("task_key"))
+            require(isinstance(binding, dict) and selected.get("attempt_id") == binding.get("attempt_id") and selected.get("result_file") == binding.get("output_file") and selected.get("result_sha256") == binding.get("result_sha256"), f"{round_id}: prior analysis selection does not match frozen checkpoint", errors)
+    return prior if len(errors) == start else {}
+
+
+def selected_final_judge(task_dir: Path, state: dict, round_id: str, round_state: dict, errors: list[str]) -> tuple[dict | None, Path | None]:
+    recheck = round_state.get("selected_evidence_recheck")
+    if isinstance(recheck, dict):
+        return selected_named_json(task_dir, state, {"judge": recheck.get("judge")}, "judge", "judge", f"reply-judge:oa_{round_state['notice_round']:02d}", round_id, errors)
+    result, path, _digest = selected_root_result(task_dir, state, "judge", "judge", errors)
+    return result, path
+
+
+def validate_final_judge_consistency(task_dir: Path, state: dict, round_id: str, round_state: dict, review: dict, errors: list[str]) -> dict | None:
+    judge, path = selected_final_judge(task_dir, state, round_id, round_state, errors)
+    if not isinstance(judge, dict) or path is None:
+        require(False, f"{round_id}: final Reply requires selected Judge legal conclusions", errors)
+        return None
+    require(type(judge.get("claims_allowable")) is bool or ("claims_allowable" in judge and judge.get("claims_allowable") is None), f"{path}: selected Judge legal conclusion is missing", errors)
+    require(isinstance(judge.get("claim_results"), list) and bool(judge["claim_results"]), f"{path}: selected Judge claim_results are required", errors)
+    outcome = review.get("outcome")
+    if outcome == "negative":
+        require(judge.get("claims_allowable") is False and judge.get("rejection_type") in {"novelty", "inventive_step"}, f"{round_id}: negative Reply disagrees with selected Judge legal conclusion", errors)
+    elif outcome == "overcome":
+        require(judge.get("claims_allowable") is True and judge.get("rejection_type") in {"none", "no_prior_art"}, f"{round_id}: overcome Reply disagrees with selected Judge legal conclusion", errors)
+    for item in review.get("reply_plan", []) if isinstance(review.get("reply_plan"), list) else []:
+        if not isinstance(item, dict):
+            continue
+        if judge.get("claims_allowable") is True:
+            require(item.get("disposition") != "negative", f"{round_id}: negative reply_plan disagrees with selected Judge legal conclusion", errors)
+        elif judge.get("claims_allowable") is False and all(row.get("claims_allowable") is False for row in judge.get("claim_results", []) if isinstance(row, dict)):
+            require(item.get("disposition") != "overcome", f"{round_id}: overcome reply_plan disagrees with selected Judge legal conclusion", errors)
+    return judge
+
+
 def validate_markdown(
-    path: Path, outcome: str, point_ids: list[int], plan: list[dict], amendment: dict, errors: list[str], *, text: str | None = None
+    path: Path, outcome: str, point_ids: list[int], plan: list[dict], amendment: dict, errors: list[str], *, text: str | None = None, legal_projection: list[str] | None = None, selected_judge: dict | None = None
 ) -> None:
     if text is None:
         try:
@@ -3715,6 +3973,7 @@ def validate_markdown(
         except SECURITY.SecurityError as exc:
             errors.append(f"{path}: unreadable Markdown: {exc}")
             return
+    text = LEGAL_VERDICTS.visible_markdown(text)
     stripped = [line for line in text.splitlines() if line.strip()]
     try:
         json.loads(text)
@@ -3733,6 +3992,13 @@ def validate_markdown(
     require(not re.search(r"\*\*|__", text), f"{path}: output must not contain Markdown bold", errors)
     require(not re.search(r"\[\^[^\]\r\n]+\](?::)?", text), f"{path}: output must not contain footnotes", errors)
     require(POSITIVE_OPINION_RE.search(text) is None, f"{path}: output cannot affirm applicant opinion", errors)
+    if legal_projection is not None:
+        author_text = LEGAL_VERDICTS.current_author_markdown(text)
+        conclusion_lines = [line.strip() for line in author_text.splitlines() if re.fullmatch(r"权利要求\d+：[\s\S]+。", line.strip()) and any(term in line for term in ("审查意见", "法律结论"))]
+        require(bool(legal_projection) and conclusion_lines == legal_projection, f"{path}: Reply legal conclusions must exactly match selected Judge in claim order", errors)
+        require(isinstance(selected_judge, dict), f"{path}: selected Judge is required for Reply legal verdicts", errors)
+        if isinstance(selected_judge, dict):
+            errors.extend(f"{path}: Reply legal verdict contradicts selected Judge: {issue}" for issue in LEGAL_VERDICTS.legal_verdict_conflicts(text, selected_judge))
     article_33 = amendment.get("article_33")
     clarity_support = amendment.get("clarity_support")
     needs_amendment_section = (
@@ -3893,7 +4159,7 @@ def validate_reply_output(
     points = review.get("points", [])
     point_ids = [item.get("point_id") for item in points if isinstance(item, dict)]
     plan = [item for item in review.get("reply_plan", []) if isinstance(item, dict)]
-    validate_markdown(output, outcome, point_ids, plan, amendment, errors, text=delivery_text)
+    validate_markdown(output, outcome, point_ids, plan, amendment, errors, text=delivery_text, legal_projection=review.get("_selected_judge_legal_projection"), selected_judge=review.get("_selected_judge_legal_conclusions"))
     expected_paths = {task_dir / expected_output(round_id, candidate) for candidate in OUTPUT_NAMES}
     for candidate in expected_paths - {output}:
         require(not candidate.exists(), f"{candidate}: filename conflicts with selected reply outcome", errors)
@@ -3968,7 +4234,7 @@ def validate_pending_reply_output(
     points = review.get("points", [])
     point_ids = [item.get("point_id") for item in points if isinstance(item, dict)]
     plan = [item for item in review.get("reply_plan", []) if isinstance(item, dict)]
-    validate_markdown(expected_delivery, outcome, point_ids, plan, amendment, errors)
+    validate_markdown(expected_delivery, outcome, point_ids, plan, amendment, errors, legal_projection=review.get("_selected_judge_legal_projection"), selected_judge=review.get("_selected_judge_legal_conclusions"))
     running = state.get("running_tasks")
     markers = [
         item for item in running if isinstance(item, dict)
@@ -4011,6 +4277,18 @@ def require_no_reply_work(
             require(isinstance(task, dict), f"{label}: hard amendment gate downstream task {task_key!r} must be an object", errors)
             if not isinstance(task, dict):
                 continue
+            handoff = round_state.get("full_review_handoff")
+            prior = handoff.get("prior_task_selections", {}).get(task_key) if isinstance(handoff, dict) else None
+            attempts = task.get("attempts")
+            if isinstance(prior, dict) and task.get("selected_attempt") == prior.get("attempt_id") and isinstance(attempts, list):
+                matching = [item for item in attempts if isinstance(item, dict) and item.get("attempt_id") == prior.get("attempt_id")]
+                terminal = all(isinstance(item, dict) and item.get("status") in {"completed", "late_completed", "failed", "interrupted"} for item in attempts)
+                newer = any(isinstance(item, dict) and item.get("status") in {"completed", "late_completed"} and str(item.get("attempt_id")) > str(prior.get("attempt_id")) for item in attempts)
+                if len(matching) == 1 and terminal and not newer and matching[0].get("status") in {"completed", "late_completed"} and all(matching[0].get(field) == prior.get(field) for field in ("attempt_id", "result_sha256", "output_file", "attempt_dir")):
+                    output = resolve_under(task_dir, prior.get("output_file"), f"{label}: frozen prior stage", errors)
+                    if output is not None:
+                        validate_result_hash(output, prior.get("result_sha256"), f"{label}: frozen prior stage", errors)
+                        continue
             require(
                 task.get("selected_attempt") is None,
                 f"{label}: hard amendment gate downstream task {task_key!r} may not select an attempt",
@@ -4044,6 +4322,19 @@ def validate_round(task_dir: Path, state: dict, round_id: str, round_state: obje
     if not isinstance(round_state, dict):
         return
     require(set(round_state) <= ROUND_FIELDS, f"{label}: state must contain only reply pointers, hashes, identity and status", errors)
+    handoff = round_state.get("full_review_handoff")
+    frozen_history = {}
+    if handoff is not None:
+        require(isinstance(handoff, dict), f"{label}: full_review_handoff must be a frozen checkpoint record", errors)
+        if isinstance(handoff, dict):
+            spec = importlib.util.spec_from_file_location("reply_full_review_handoff", ROOT / "scripts/resume_reply_full_review.py")
+            assert spec and spec.loader
+            bridge = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(bridge)
+            handoff_errors = bridge.validate_frozen_handoff(task_dir, handoff)
+            errors.extend(handoff_errors)
+            if not handoff_errors:
+                frozen_history = validate_frozen_reply_history(task_dir, state, round_id, round_state, errors)
     match = ROUND_RE.fullmatch(round_id)
     require(match is not None, f"{label}: round id is invalid", errors)
     notice_round = round_state.get("notice_round")
@@ -4063,6 +4354,19 @@ def validate_round(task_dir: Path, state: dict, round_id: str, round_state: obje
     if manifest is None or type(notice_round) is not int:
         return
     validate_current_claims_origin(task_dir, state, round_id, manifest, errors)
+    if isinstance(handoff, dict):
+        spec = importlib.util.spec_from_file_location("reply_handoff_claim_source", ROOT / "scripts/build_reply_task_info.py")
+        assert spec and spec.loader
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        try:
+            role, pointer, _source_path, _source_hash, source_text = builder._selected_claim_source(task_dir, state, round_id)
+            require(sha256_json(builder.BUILDER.extract_claims(source_text)) == handoff.get("claims_sha256"), f"{label}: full-review handoff no longer matches authoritative claims", errors)
+            source = handoff.get("claims_source")
+            fields = ("task_key", "attempt_id", "result_file", "result_sha256", "file_path", "file_sha256")
+            require(isinstance(source, dict) and source.get("role") == role and all(source.get(field) == pointer.get(field) for field in fields), f"{label}: full-review handoff claim source is not the selected authoritative source", errors)
+        except (OSError, ValueError) as exc:
+            errors.append(f"{label}: invalid full-review claim source: {exc}")
     if status == "input_ready":
         validate_selected_case_documents(task_dir, state, round_id, round_state, manifest, require_all=False, errors=errors)
         require(not round_state.get("selected_amendment_review"), f"{label}: input-ready round cannot select amendment review", errors)
@@ -4110,6 +4414,7 @@ def validate_round(task_dir: Path, state: dict, round_id: str, round_state: obje
         require_no_reply_work(task_dir, state, round_id, round_state, hard=False, errors=errors)
         return
     precheck_route: str | None = None
+    precheck_valid = False
     precheck_result: dict | None = None
     precheck_checkpoint = False
     precheck_pointer = round_state.get("selected_reply_precheck")
@@ -4127,10 +4432,12 @@ def validate_round(task_dir: Path, state: dict, round_id: str, round_state: obje
         if precheck is None or precheck_path is None:
             return
         precheck_result = precheck
+        precheck_error_count = len(errors)
         precheck_route = validate_reply_precheck(
             task_dir, precheck, precheck_path, amendment_path, amendment,
             round_id, round_state, hashes, errors,
         )
+        precheck_valid = len(errors) == precheck_error_count
         if status == "reply_prechecked" and not round_state.get("selected_reply_review"):
             require(not round_state.get("selected_reply"), f"{label}: precheck checkpoint cannot select Markdown", errors)
             precheck_checkpoint = True
@@ -4201,6 +4508,8 @@ def validate_round(task_dir: Path, state: dict, round_id: str, round_state: obje
         payloads=evidence_payloads,
         owner_paths=evidence_owner_paths,
         require_root_snapshots=has_recheck,
+        include_root=not (precheck_valid and precheck_route == "rerun_feature_compare_judge"),
+        frozen_history=frozen_history,
     )
     if precheck_checkpoint:
         return
@@ -4233,6 +4542,10 @@ def validate_round(task_dir: Path, state: dict, round_id: str, round_state: obje
         precheck_route=precheck_route, precheck=precheck_result,
         evidence_registry=evidence_registry,
     )
+    if outcome != "unassessable" and reply_semantics_required(state, round_id, round_state):
+        final_judge = validate_final_judge_consistency(task_dir, state, round_id, round_state, review, errors)
+        if isinstance(final_judge, dict):
+            review = {**review, "_selected_judge_legal_projection": derive_reply_legal_projection(final_judge), "_selected_judge_legal_conclusions": final_judge}
     if outcome is None:
         return
     if gate == "draft_only":

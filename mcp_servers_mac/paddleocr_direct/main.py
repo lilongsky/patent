@@ -20,6 +20,7 @@ from typing import Optional
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from mcp_workspace import atomic_write_text, workspace_file
+from mcp_ocr_lifecycle import serve, worker_main
 
 SERVER_URL = os.environ.get("PADDLEOCR_SERVER_URL", "").rstrip("/")
 ACCESS_TOKEN = (
@@ -328,40 +329,9 @@ async def _handle(request: dict) -> Optional[dict]:
 
 
 async def _main():
-    loop = asyncio.get_event_loop()
-    reader = asyncio.StreamReader()
-    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
-
-    while True:
-        try:
-            line = await reader.readline()
-        except Exception:
-            break
-        if not line:
-            break
-        line = line.strip()
-        if not line:
-            continue
-
-        req_id = None
-        try:
-            request = json.loads(line)
-            req_id = request.get("id")
-            response = await _handle(request)
-            if response is not None:
-                sys.stdout.write(json.dumps(response) + "\n")
-                sys.stdout.flush()
-        except json.JSONDecodeError:
-            continue
-        except Exception as exc:
-            err = {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32603, "message": str(exc)},
-            }
-            sys.stdout.write(json.dumps(err) + "\n")
-            sys.stdout.flush()
+    await serve(_handle, __file__, _workspace_path, prefix=".paddleocr-",
+                timeout=float(os.environ.get("PADDLEOCR_DOCUMENT_TIMEOUT", "330")))
 
 
 if __name__ == "__main__":
-    asyncio.run(_main())
+    asyncio.run(worker_main(_handle) if "--ocr-worker" in sys.argv else _main())

@@ -381,3 +381,38 @@ def test_stdio_survives_truncated_http_response_and_writes_typed_receipts(tmp_pa
     assert first_receipt["organic"] == []
     assert second_receipt["outcome"] == "accepted"
     assert second_receipt["organic"][0]["url"] == "https://example.test/recovered"
+
+
+def test_missing_key_public_stdio_is_service_failure_without_any_provider_request(tmp_path):
+    from test_mcp_ocr_lifecycle_stdio import RPC
+    caller, case = valid_case_root(tmp_path)
+    requests = []
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_): pass
+        def do_POST(self):
+            requests.append(self.path)
+            self.send_error(500)
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+    env = {k:v for k,v in os.environ.items() if k in {'PATH','LANG'}}
+    env.update(MINIMAX_API_HOST=f'http://127.0.0.1:{server.server_port}', MCP_CALLER_WORKSPACE_ROOT=str(caller))
+    script = Path(__file__).resolve().parents[1] / 'mcp_servers_mac/minimax_websearch/main.py'
+    client = RPC([sys.executable, str(script)], env)
+    output = case / 'receipt.json'
+    before = (case / 'workflow_state.json').read_bytes()
+    try:
+        client.send({'id':2, 'method':'tools/call', 'params':{'name':'web_search', 'arguments':{
+            'query':'missing key', 'workspace_root':str(case), 'output_file':str(output)}}})
+        response = client.receive()
+        assert response['result']['isError']
+        summary = json.loads(response['result']['content'][0]['text'])
+        assert summary['status'] == 'failed' and summary['outcome'] == 'service_failure'
+        receipt = json.loads(output.read_text())
+        assert receipt['provider_status'] == 'error' and receipt['outcome'] == 'service_failure'
+        assert 'MINIMAX_API_KEY is required' in receipt['error']
+        assert requests == []
+        assert (case / 'workflow_state.json').read_bytes() == before
+        client.send({'id':3, 'method':'tools/list'})
+        assert client.receive()['id'] == 3
+    finally:
+        client.close(); server.shutdown(); server.server_close(); thread.join(2)

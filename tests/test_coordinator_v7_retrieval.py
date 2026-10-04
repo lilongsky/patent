@@ -137,7 +137,7 @@ def _run_v7_retrieval_scenario(
         screen_result["need_fulltext"] = [{
             "doc_id": "CN100001A", "doc_type": "patent",
             "source_round_id": "round_001", "search_goal": "novelty_search",
-            "d_result_file": attempt["output_file"],
+            "d_result_file": screen["output_file"],
         }]
         screen_attempt = case.read_state()["tasks"][screen["task_key"]]["attempts"][0]
         screen_draft = case.case / screen_attempt["attempt_dir"] / "result.preflight.json"

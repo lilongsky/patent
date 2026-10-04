@@ -735,6 +735,9 @@ def _current_manifest_base(root: Path, state: Mapping[str, Any], attempt: Mappin
         if io.get("selected_inputs") != current_io.get("selected_inputs"):
             raise ManifestError("Report selected inputs changed after dispatch")
         base["report_context"] = copy.deepcopy(expected_context)
+        for frozen_field in ("report_semantics", "report_validation_context"):
+            if frozen_field in io:
+                base[frozen_field] = copy.deepcopy(io[frozen_field])
         entries = [{"path": item["path"], "sha256": item["sha256"]} for item in io["selected_inputs"] if item.get("kind") != "failure_disclosure"]
         # Multiple typed bindings may name one file. Retain all typed bindings
         # separately while the byte manifest contains each path exactly once.

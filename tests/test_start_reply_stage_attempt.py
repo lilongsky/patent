@@ -129,11 +129,19 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
         )
 
     def start(self, stage, attempt_id="attempt_001"):
-        with self.stage_patches()[0], self.stage_patches()[1], self.stage_patches()[2], self.stage_patches()[3], self.stage_patches()[4]:
+        with self.stage_patches()[0], self.stage_patches()[1], self.stage_patches()[2], self.stage_patches()[3], self.stage_patches()[4], self.legal_prerequisite():
             return STARTER.start_attempt(self.state_path, self.read_state()["revision"], stage, 3, attempt_id)
 
+    def legal_prerequisite(self):
+        # This unit checks registration markers with selected-input helpers
+        # stubbed; substantive selected-Judge admission has separate CLI tests.
+        return mock.patch.object(STARTER.REPLY_VALIDATOR, "validate_final_judge_consistency", return_value={
+            "claims_allowable": False, "rejection_type": "novelty",
+            "claim_results": [{"claim_number": 1, "claims_allowable": False, "rejection_type": "novelty"}],
+        })
+
     def verify(self, stage, attempt_id="attempt_001", require_ready=True):
-        with self.stage_patches()[1], self.stage_patches()[2], self.stage_patches()[3], self.stage_patches()[4]:
+        with self.stage_patches()[1], self.stage_patches()[2], self.stage_patches()[3], self.stage_patches()[4], self.legal_prerequisite():
             return STARTER.verify_attempt(
                 self.state_path, stage, 3, attempt_id, require_ready=require_ready
             )
@@ -155,6 +163,8 @@ class ReplyStageAttemptStartTest(unittest.TestCase):
                 self.assertEqual(marker["output_file"], attempt["output_file"])
                 self.assertEqual(marker["input_files"], attempt["input_files"])
                 self.assertTrue((self.root / context["attempt_dir"]).is_dir())
+                if stage == "reply":
+                    self.assertEqual(context["required_legal_conclusions"], ["权利要求1：维持新颖性审查意见。"])
                 if stage == "amendment-review":
                     with self.assertRaisesRegex(ValueError, "claim_anchor_file"):
                         self.verify(stage)

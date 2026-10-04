@@ -21,20 +21,45 @@
   "confidence": "__REQUIRED__",
   "quote_from_text": "__REQUIRED__",
   "reasoning": "__REQUIRED__",
-  "matched_features": ["__REQUIRED__"],
-  "unmatched_features": ["__REQUIRED__"],
-  "equivalent_features": ["__REQUIRED__"],
-  "partially_matched_features": ["__REQUIRED__"],
-  "feature_matrix": [{"feature_id": "__REQUIRED__", "match_status": "__REQUIRED__"}],
-  "matched_claim_elements": ["__REQUIRED__"],
+  "matched_features": [
+    "__REQUIRED__"
+  ],
+  "unmatched_features": [
+    "__REQUIRED__"
+  ],
+  "equivalent_features": [
+    "__REQUIRED__"
+  ],
+  "partially_matched_features": [
+    "__REQUIRED__"
+  ],
+  "feature_matrix": [
+    {
+      "feature_id": "__REQUIRED__",
+      "feature_text": "__REQUIRED__",
+      "match_status": "__REQUIRED__",
+      "evidence_type": "__REQUIRED__",
+      "evidence_quote": "__REQUIRED__",
+      "disclosure_location": "__REQUIRED__",
+      "reason": "__REQUIRED__",
+      "evidence_ref_feature_id": null
+    }
+  ],
+  "matched_claim_elements": [
+    "__REQUIRED__"
+  ],
   "technical_problem_match": "__REQUIRED__",
   "d1_candidate_strength": "__REQUIRED__",
-  "distinguishing_features_if_d1": ["__REQUIRED__"],
+  "distinguishing_features_if_d1": [
+    "__REQUIRED__"
+  ],
   "novelty_destroyed": "__REQUIRED__",
   "inventive_step_concern": "__REQUIRED__",
   "inventive_step_reason": "__REQUIRED__",
   "basis_id": "__REQUIRED__",
-  "basis_ids": ["__REQUIRED__"],
+  "basis_ids": [
+    "__REQUIRED__"
+  ],
   "evidence_by_basis": "__REQUIRED__",
   "evidence_files_by_basis": "__REQUIRED__"
 }

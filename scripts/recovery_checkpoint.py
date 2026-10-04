@@ -27,6 +27,10 @@ _SECURITY_SPEC = importlib.util.spec_from_file_location(
 assert _SECURITY_SPEC and _SECURITY_SPEC.loader
 SECURITY = importlib.util.module_from_spec(_SECURITY_SPEC)
 _SECURITY_SPEC.loader.exec_module(SECURITY)
+_STATE_SPEC = importlib.util.spec_from_file_location("recovery_checkpoint_state", Path(__file__).with_name("update_workflow_state.py"))
+assert _STATE_SPEC and _STATE_SPEC.loader
+STATE = importlib.util.module_from_spec(_STATE_SPEC)
+_STATE_SPEC.loader.exec_module(STATE)
 
 
 PUBLICATION_RE = re.compile(r"^CN\d+A$")
@@ -75,7 +79,8 @@ def _read_state(path: Path) -> dict[str, Any]:
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise RecoveryError("workflow_state.json must be a unique regular file")
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        payload, _mode = STATE.read_state_readonly(path)
+        value = json.loads(payload.decode("utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise RecoveryError(f"workflow_state.json is unreadable: {exc}") from exc
     if not isinstance(value, dict):

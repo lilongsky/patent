@@ -996,6 +996,14 @@ def verify_case_completion(task_dir: Path, *, include_receipt: bool = False) -> 
         for issue in base_receipt.get("hard", []):
             if isinstance(issue, Mapping):
                 audit.failed("BASE_VALIDATOR", str(issue.get("message", "workflow validator rejected the task")), "workflow_state.json")
+        if state.get("contract_version") == 7:
+            # Share the coordinator's exact obligation semantics, including
+            # explicit Fetch/Compare requests that an explanation cannot fulfill.
+            pending = VALIDATOR.GAP.V7.readiness(state).get("required_obligations", [])
+            if pending:
+                audit.failed("REQUIRED_OBLIGATIONS", "required work remains: " + ", ".join(pending), state_path)
+            else:
+                audit.passed("REQUIRED_OBLIGATIONS", "all required coordinator obligations are fulfilled or withdrawn")
         _check_state_quiescence(root, state, audit, base_valid=not bool(base_receipt.get("hard")))
         _check_target(root, state, audit)
         feature, feature_path = _check_feature(root, state, audit)

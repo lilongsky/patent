@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 from pathlib import Path
 
-from tests.reply_test_helpers import ensure_selection_snapshots, rebuild_selection_binding
+from tests.reply_test_helpers import ensure_selection_snapshots, rebuild_selection_binding, claim_features, comparison_rows, judge_legal_conclusions
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -293,6 +293,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         }
 
     def markdown(self, outcome):
+        projection = "\n\n".join(VALIDATOR.derive_reply_legal_projection(judge_legal_conclusions(self.claims, allowable=outcome == "overcome")))
         if outcome == "negative":
             return """对申请人意见的答复
 
@@ -304,8 +305,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
 
 针对（1）D1 和 D2 的已选中全文及比对结果已经说明该特征的技术启示。
 
-综上，申请人的意见不具有说服力。
-"""
+""" + projection + "\n\n综上，申请人的意见不具有说服力。\n"
         if outcome == "mixed":
             return """对申请人意见的答复
 
@@ -316,11 +316,11 @@ class ReplyRoundValidationTest(unittest.TestCase):
 对此，审查员答复如下：
 
 针对（1）【复核注：需补充前次通知书已采用常识基础的证据。】
-"""
+""" + projection + "\n"
         return """申请人意见克服分析
 
 针对现有审查证据，D1/D2 未能充分覆盖修改后的必要技术特征，现有理由不足以维持新颖性或创造性否定。
-"""
+""" + projection + "\n"
 
     def build(self, outcome):
         for candidate in VALIDATOR.OUTPUT_NAMES:
@@ -331,11 +331,11 @@ class ReplyRoundValidationTest(unittest.TestCase):
         fetch_path = self.json_path("fetch_D1")
         fulltext = fetch_path.parent / "artifacts" / "fulltext.md"
         fulltext.parent.mkdir(parents=True, exist_ok=True)
-        fulltext.write_text("selected D1 fulltext", encoding="utf-8")
+        fulltext.write_text("selected D1 fulltext\n" + "\n".join(claim["text"] for claim in self.claims), encoding="utf-8")
         fetch_path.write_text(json.dumps({
             "task_key": "fetch_D1", "attempt_id": "attempt_001", "task_id": "CN2024000001A",
             "mode": "comparative_docs", "status": "success", "method": "existing_file",
-            "file_path": str(fulltext.relative_to(self.root)), "char_count": len("selected D1 fulltext"),
+            "file_path": str(fulltext.relative_to(self.root)), "char_count": len(fulltext.read_text(encoding="utf-8")),
             "attempts": [{"source": "existing_file", "status": "success"}], "error_code": None, "error": None,
             "batch_id": "fetch_D1", "doc_id": "D1", "source_round_id": "round_001",
             "search_goal": "novelty_search", "d_result_file": None, "publication_date": "20200101",
@@ -347,6 +347,13 @@ class ReplyRoundValidationTest(unittest.TestCase):
             "basis_id": "ck-1",
             "selected_fulltext_file": str(fulltext.relative_to(self.root)),
             "selected_fulltext_sha256": hashlib.sha256(fulltext.read_bytes()).hexdigest(),
+        }), encoding="utf-8")
+        judge_path = self.root / "attempts/judge/attempt_001/result.json"
+        judge_path.parent.mkdir(parents=True, exist_ok=True)
+        judge_path.write_text(json.dumps({
+            **judge_legal_conclusions(self.claims, allowable=outcome == "overcome"),
+            "task_key": "judge", "attempt_id": "attempt_001", "closest_prior_art_id": "D1",
+            "compare_result_files": [str(compare_path.relative_to(self.root))],
         }), encoding="utf-8")
         precheck_path = self.json_path("reply_review_precheck")
         precheck = {
@@ -451,6 +458,13 @@ class ReplyRoundValidationTest(unittest.TestCase):
             },
         }
         state["tasks"].update(self.case_document_tasks)
+        state["tasks"]["judge"] = {
+            "agent": "judge", "selected_attempt": "attempt_001", "attempts": [{
+                "attempt_id": "attempt_001", "status": "completed",
+                "attempt_dir": str(judge_path.parent.relative_to(self.root)),
+                "output_file": str(judge_path.relative_to(self.root)),
+            }],
+        }
         state["documents"] = {
             "D1": {
                 "selected_f_attempt": "attempt_001",
@@ -1272,7 +1286,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
             "retrieval_contract_version": 2,
             "task_key": "reply-feature:oa_03", "attempt_id": "attempt_001", "task_info_file": task_info_file,
             "task_info_sha256": task_info_sha, "claims_sha256": VALIDATOR.sha256_json(self.claims),
-            "atomic_features": [{"id": "F1", "translation_variants_en": ["device", "apparatus"]}],
+            "atomic_features": claim_features(self.claims),
         }), encoding="utf-8")
         compare_path = self.root / "attempts/reply_compare_oa_03_D1/attempt_001/result.json"
         compare_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1286,7 +1300,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
             "feature_result_sha256": hashlib.sha256(feature_path.read_bytes()).hexdigest(),
             "selected_fulltext_file": fulltext,
             "selected_fulltext_sha256": hashlib.sha256((self.root / fulltext).read_bytes()).hexdigest(),
-            "feature_matrix": [{"feature_id": "F1", "match_status": "missing"}],
+            "feature_matrix": comparison_rows(claim_features(self.claims)),
         }), encoding="utf-8")
         precheck_path = self.root / "attempts/reply_review_precheck_oa_03/attempt_001/result.json"
         precheck_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1313,6 +1327,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         judge_path = self.root / "attempts/reply_judge_oa_03/attempt_001/result.json"
         judge_path.parent.mkdir(parents=True, exist_ok=True)
         judge_path.write_text(json.dumps({
+            **judge_legal_conclusions(self.claims),
             "task_key": "reply-judge:oa_03", "attempt_id": "attempt_001", "task_info_file": task_info_file,
             "task_info_sha256": task_info_sha, "claims_sha256": VALIDATOR.sha256_json(self.claims),
             "feature_result_file": str(feature_path.relative_to(self.root)),
@@ -1329,6 +1344,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         root_judge_path.parent.mkdir(parents=True, exist_ok=True)
         root_compare_path = self.root / "attempts/compare_D1_oa_03/attempt_001/result.json"
         root_judge_path.write_text(json.dumps({
+            **judge_legal_conclusions(self.claims),
             "task_key": "judge", "attempt_id": "attempt_001", "closest_prior_art_id": "D1",
             "compare_result_files": [str(root_compare_path.relative_to(self.root))],
         }), encoding="utf-8")
@@ -1433,6 +1449,12 @@ class ReplyRoundValidationTest(unittest.TestCase):
         root_judge["closest_prior_art_id"] = publication
         root_judge_path.write_text(json.dumps(root_judge), encoding="utf-8")
         self.state["documents"][publication] = self.state["documents"].pop("D1")
+        judge_pointer = round_state["selected_evidence_recheck"]["judge"]
+        reply_judge_path = self.root / judge_pointer["result_file"]
+        reply_judge = json.loads(reply_judge_path.read_text(encoding="utf-8"))
+        for row in reply_judge["claim_results"]:
+            row["compare_doc_ids"] = [publication]
+        reply_judge_path.write_text(json.dumps(reply_judge), encoding="utf-8")
         recheck_task = self.state["tasks"].pop("reply-compare:oa_03:D1")
         self.state["tasks"][reply_compare_key] = recheck_task
         recheck_task["attempts"][0]["attempt_dir"] = str(recheck_compare_path.parent.relative_to(self.root))
@@ -1453,8 +1475,12 @@ class ReplyRoundValidationTest(unittest.TestCase):
         )
         self.state = json.loads((self.root / "workflow_state.json").read_text(encoding="utf-8"))
         self.state["reply_rounds"][self.round_id]["status"] = "completed"
+        selected_round = self.state["reply_rounds"][self.round_id]
+        reply_judge.update({field: selected_round[field] for field in ("oa_citations_file", "oa_citations_sha256")})
+        reply_judge_path.write_text(json.dumps(reply_judge), encoding="utf-8")
         compare_pointer = self.state["reply_rounds"][self.round_id]["selected_evidence_recheck"]["compares"][0]
         self.state["tasks"][reply_compare_key]["attempts"][0]["result_snapshot_file"] = compare_pointer["result_snapshot_file"]
+        self.save_state()
 
     def refresh_reply_precheck_binding(self):
         precheck_path = self.root / "attempts/reply_review_precheck_oa_03/attempt_001/result.json"
@@ -1632,9 +1658,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
         self.save_state()
         self.assertTrue(any("sufficient without evidence" in error for error in self.errors()), self.errors())
 
-        cross_basis_evidence = str(
-            self.root / "attempts/compare_D1_oa_03/attempt_001/result.json"
-        ).replace(str(self.root) + "/", "")
+        cross_basis_evidence = self.state["reply_rounds"][self.round_id]["selected_evidence_recheck"]["compares"][0]["result_file"]
         basis_results[1]["evidence_files"] = [cross_basis_evidence]
         judge["common_knowledge_basis_results"] = basis_results
         judge_path.write_text(json.dumps(judge), encoding="utf-8")
@@ -1774,7 +1798,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
                     judge_path.write_text(json.dumps(judge), encoding="utf-8")
                     self.save_state()
                 else:
-                    compare_path = self.root / "attempts/compare_D1_oa_03/attempt_001/result.json"
+                    compare_path = self.root / self.state["reply_rounds"][self.round_id]["selected_evidence_recheck"]["compares"][0]["result_file"]
                     compare_path.write_text(
                         compare_path.read_text(encoding="utf-8") + "\nchanged\n",
                         encoding="utf-8",
@@ -2046,7 +2070,7 @@ class ReplyRoundValidationTest(unittest.TestCase):
             "feature_result_sha256": hashlib.sha256(feature_path.read_bytes()).hexdigest(),
             "selected_fulltext_file": str(d2_fulltext.relative_to(self.root)),
             "selected_fulltext_sha256": hashlib.sha256(d2_fulltext.read_bytes()).hexdigest(),
-            "feature_matrix": [{"feature_id": "F1", "match_status": "missing"}],
+            "feature_matrix": comparison_rows(claim_features(self.claims)),
         }), encoding="utf-8")
         base_compare = self.root / f"attempts/compare_{VALIDATOR.recheck_task_key_fs(d2_doc_id)}/attempt_001/result.json"
         base_compare.parent.mkdir(parents=True, exist_ok=True)

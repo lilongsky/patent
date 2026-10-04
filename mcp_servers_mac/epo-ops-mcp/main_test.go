@@ -1,18 +1,146 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	epo "github.com/patent-dev/epo-ops"
 )
+
+func TestMCPDeadlineThenExplicitStopSuppressesFailurePublication(t *testing.T) {
+	for _, stop := range []string{"cancel", "eof", "deadline_only"} {
+		t.Run(stop, func(t *testing.T) {
+			caller := t.TempDir()
+			root := filepath.Join(caller, "workspace", "case")
+			if err := os.MkdirAll(root, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "workflow_state.json"), []byte(`{"revision":0}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("MCP_CALLER_WORKSPACE_ROOT", caller)
+			artifact := filepath.Join(root, "failure.json")
+			inputR, inputW := io.Pipe()
+			outputR, outputW := io.Pipe()
+			defer inputR.Close()
+			defer inputW.Close()
+			defer outputR.Close()
+			defer outputW.Close()
+			deadlineReached, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			executions := make(chan *toolExecution, 1)
+			responses := make(chan map[string]interface{}, 8)
+			go func() {
+				defer close(responses)
+				scanner := bufio.NewScanner(outputR)
+				for scanner.Scan() {
+					var response map[string]interface{}
+					if json.Unmarshal(scanner.Bytes(), &response) == nil {
+						responses <- response
+					}
+				}
+			}()
+			go func() {
+				serveMCP(inputR, outputW, 30*time.Millisecond, func(ctx context.Context, _ ToolCallParams) (string, error) {
+					executions <- ctx.Value(executionKey{}).(*toolExecution)
+					<-ctx.Done()
+					close(deadlineReached)
+					<-release
+					handle, err := openWorkspaceOutputForRoot(root, artifact)
+					if err != nil {
+						return "", err
+					}
+					defer handle.Close()
+					err = publishSearchForRequest(ctx, handle, SearchOutput{EvidenceSchemaVersion: 3, Status: "failed", Error: "deadline reached", Results: []SearchResultItem{}})
+					return "", err
+				})
+				outputW.Close()
+				close(finished)
+			}()
+			send := func(value interface{}) {
+				raw, _ := json.Marshal(value)
+				if _, err := fmt.Fprintf(inputW, "%s\n", raw); err != nil {
+					t.Fatal(err)
+				}
+			}
+			send(map[string]interface{}{"id": 2, "method": "tools/call", "params": map[string]interface{}{"name": "controlled", "arguments": map[string]interface{}{}}})
+			select {
+			case <-deadlineReached:
+			case <-time.After(2 * time.Second):
+				t.Fatal("deadline not reached")
+			}
+			execution := <-executions
+			if stop == "cancel" {
+				send(map[string]interface{}{"method": "notifications/cancelled", "params": map[string]interface{}{"requestId": 2}})
+				send(map[string]interface{}{"id": 3, "method": "tools/list"})
+				select {
+				case response := <-responses:
+					if response["id"] != float64(3) {
+						t.Fatalf("unexpected before release: %v", response)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("cancel/list dispatcher stalled")
+				}
+			} else if stop == "eof" {
+				inputW.Close()
+				until := time.Now().Add(2 * time.Second)
+				for {
+					execution.mu.Lock()
+					cancelled := execution.explicitlyCancelled
+					execution.mu.Unlock()
+					if cancelled {
+						break
+					}
+					if time.Now().After(until) {
+						t.Fatal("EOF not processed")
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+			close(release)
+			emitted := false
+			if stop == "deadline_only" {
+				select {
+				case response := <-responses:
+					emitted = response["id"] == float64(2)
+				case <-time.After(2 * time.Second):
+					t.Fatal("honest deadline failure response missing")
+				}
+			}
+			inputW.Close()
+			select {
+			case <-finished:
+			case <-time.After(2 * time.Second):
+				t.Fatal("stdio server did not finish")
+			}
+			for response := range responses {
+				emitted = emitted || response["id"] == float64(2)
+			}
+			raw, err := os.ReadFile(artifact)
+			published := err == nil
+			if stop == "deadline_only" {
+				if !published || !emitted || !strings.Contains(string(raw), `"status": "failed"`) {
+					t.Fatalf("deadline failure must remain visible: %s emitted=%v err=%v", raw, emitted, err)
+				}
+			} else if published || emitted {
+				t.Fatalf("late publication/response after %s: published=%v emitted=%v", stop, published, emitted)
+			}
+		})
+	}
+}
 
 func TestValidateCQLAcceptsCanonicalProximity(t *testing.T) {
 	tests := []string{
@@ -2287,4 +2415,364 @@ func TestExplicitWorkspaceRootDoesNotLeakLegacyOutputHandle(t *testing.T) {
 			t.Fatalf("explicit workspace abstracts leaked %d file descriptors", leaked)
 		}
 	})
+}
+
+// This subprocess executes the production public stdio dispatcher and real
+// HTTP clients against the parent test's loopback OPS. No real key/provider.
+type loopbackAuthenticator struct{ url string }
+
+func (a *loopbackAuthenticator) GetToken(ctx context.Context) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.url+"/auth", nil)
+	if err != nil {
+		return "", err
+	}
+	response, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer response.Body.Close()
+	if _, err := io.Copy(io.Discard, response.Body); err != nil {
+		return "", err
+	}
+	return "public-test-token", nil
+}
+func (a *loopbackAuthenticator) ClearToken() {}
+
+func TestMCPPublicStdioHelper(t *testing.T) {
+	if os.Getenv("EPO_STDIO_TEST_CHILD") != "1" {
+		return
+	}
+	base := os.Getenv("EPO_STDIO_TEST_URL")
+	duration, err := time.ParseDuration(os.Getenv("EPO_STDIO_TEST_BUDGET"))
+	if err != nil {
+		panic(err)
+	}
+	client := &publishedSearchClient{baseURL: base, httpClient: &http.Client{Timeout: time.Second},
+		authenticator: &loopbackAuthenticator{url: base}}
+	fulltext, err := epo.NewClient(&epo.Config{ConsumerKey: "public-test", ConsumerSecret: "public-test",
+		BaseURL: base, AuthURL: base + "/token"})
+	if err != nil {
+		panic(err)
+	}
+	serveMCP(os.Stdin, os.Stdout, duration, func(ctx context.Context, params ToolCallParams) (string, error) {
+		switch params.Name {
+		case "search_patents":
+			return handleSearchPatents(ctx, client, params.Arguments)
+		case "get_patent_abstracts":
+			return handleGetPatentAbstracts(ctx, client, params.Arguments)
+		case "get_patent_fulltext":
+			return handleGetPatentFulltext(ctx, fulltext, params.Arguments)
+		default:
+			return "", fmt.Errorf("unexpected test tool")
+		}
+	})
+	os.Exit(0)
+}
+
+func TestMCPPublicStdioDeadlineAndCancellation(t *testing.T) {
+	for _, mode := range []string{"normal", "authentication_deadline", "pagination_deadline", "retry_deadline", "cancel_request", "cancel_backoff", "fulltext_cancel", "abstract_normal", "abstract_deadline", "abstract_cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			caller := t.TempDir()
+			root := strictCaseRoot(t, caller, "CN1A1")
+			if err := os.MkdirAll(filepath.Join(root, "evidence"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			statePath := filepath.Join(root, "workflow_state.json")
+			stateBefore, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			output := filepath.Join(root, "evidence", "search.json")
+			active := make(chan struct{}, 1)
+			var authCalls, providerCalls atomic.Int32
+			var claimsCalls, descriptionCalls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if r.URL.Path == "/token" {
+					w.Header().Set("Content-Type", "application/json")
+					fmt.Fprint(w, `{"access_token":"public-test-token","expires_in":"3600","token_type":"Bearer"}`)
+					return
+				}
+				if r.URL.Path == "/auth" {
+					authCalls.Add(1)
+					if mode == "authentication_deadline" {
+						select {
+						case active <- struct{}{}:
+						default:
+						}
+						<-r.Context().Done()
+						return
+					}
+					if mode == "pagination_deadline" {
+						select {
+						case <-time.After(30 * time.Millisecond):
+						case <-r.Context().Done():
+							return
+						}
+					}
+					fmt.Fprint(w, "public-test-token")
+					return
+				}
+				if strings.HasSuffix(r.URL.Path, "/claims") {
+					claimsCalls.Add(1)
+					select {
+					case active <- struct{}{}:
+					default:
+					}
+					<-r.Context().Done()
+					return
+				}
+				if strings.HasSuffix(r.URL.Path, "/description") {
+					descriptionCalls.Add(1)
+					t.Error("description after cancelled claims")
+					return
+				}
+				providerCalls.Add(1)
+				if (mode == "cancel_request" || mode == "abstract_cancel") && providerCalls.Load() == 1 {
+					select {
+					case active <- struct{}{}:
+					default:
+					}
+					<-r.Context().Done()
+					return
+				}
+				if (mode == "retry_deadline" || mode == "cancel_backoff") && providerCalls.Load() == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					fmt.Fprint(w, "try later")
+					select {
+					case active <- struct{}{}:
+					default:
+					}
+					return
+				}
+				if strings.HasPrefix(mode, "abstract_") && r.Method == http.MethodPost {
+					ordinal := providerCalls.Load()
+					if mode == "abstract_deadline" {
+						delay := 40 * time.Millisecond
+						if ordinal == 2 {
+							delay = 300 * time.Millisecond
+						}
+						select {
+						case <-time.After(delay):
+						case <-r.Context().Done():
+							return
+						}
+					}
+					publications := searchTestPublications(1, 100)
+					if ordinal == 2 {
+						publications = searchTestPublications(101, 1)
+					}
+					fmt.Fprint(w, abstractTestXML(publications, false))
+					return
+				}
+				rangeValue := r.URL.Query().Get("Range")
+				if mode == "pagination_deadline" {
+					delay := 40 * time.Millisecond
+					if rangeValue == "101-101" {
+						delay = 300 * time.Millisecond
+					}
+					select {
+					case <-time.After(delay):
+					case <-r.Context().Done():
+						return
+					}
+				}
+				publications := searchTestPublications(1, 100)
+				if rangeValue == "101-101" {
+					publications = searchTestPublications(101, 1)
+				}
+				fmt.Fprint(w, searchTestXML(101, publications))
+			}))
+			defer server.Close()
+			budget := 200 * time.Millisecond
+			command := exec.Command(os.Args[0], "-test.run=^TestMCPPublicStdioHelper$")
+			command.Env = append(os.Environ(), "EPO_STDIO_TEST_CHILD=1", "EPO_STDIO_TEST_URL="+server.URL,
+				"EPO_STDIO_TEST_BUDGET="+budget.String(), "MCP_CALLER_WORKSPACE_ROOT="+caller)
+			stdin, err := command.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stdout, err := command.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := command.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				stdin.Close()
+				if err := command.Wait(); err != nil {
+					t.Errorf("stdio child: %v", err)
+				}
+			}()
+			responses := make(chan Response, 8)
+			go func() {
+				decoder := json.NewDecoder(stdout)
+				for {
+					var response Response
+					if decoder.Decode(&response) != nil {
+						return
+					}
+					responses <- response
+				}
+			}()
+			send := func(value interface{}) {
+				payload, _ := json.Marshal(value)
+				if _, err := fmt.Fprintln(stdin, string(payload)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			receive := func() Response {
+				select {
+				case response := <-responses:
+					return response
+				case <-time.After(2 * time.Second):
+					t.Fatal("stdio deadline")
+					return Response{}
+				}
+			}
+			send(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+			if receive().ID != float64(1) {
+				t.Fatal("initialize")
+			}
+			tool := "search_patents"
+			arguments := interface{}(SearchArgs{Keywords: "ta=fixture", MaxResults: 101, PubDateBefore: "20250101", WorkspaceRoot: root, OutputFile: output})
+			if mode == "fulltext_cancel" {
+				tool = "get_patent_fulltext"
+				arguments = map[string]string{"doc_id": "EP1000000A1"}
+			}
+			if strings.HasPrefix(mode, "abstract_") {
+				tool = "get_patent_abstracts"
+				arguments = AbstractArgs{PublicationNumbers: searchTestPublications(1, 101), WorkspaceRoot: root, OutputFile: output}
+			}
+			started := time.Now()
+			send(map[string]interface{}{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": map[string]interface{}{"name": tool, "arguments": arguments}})
+			cancelled := strings.HasPrefix(mode, "cancel_") || mode == "fulltext_cancel" || mode == "abstract_cancel"
+			if cancelled {
+				select {
+				case <-active:
+				case response := <-responses:
+					t.Fatalf("operation returned before start: %#v", response)
+				case <-time.After(time.Second):
+					t.Fatal("operation did not start")
+				}
+				send(map[string]interface{}{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": map[string]interface{}{"requestId": 2}})
+				send(map[string]interface{}{"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+				if receive().ID != float64(3) {
+					t.Fatal("cancelled operation blocked next request or returned a late success")
+				}
+				time.Sleep(100 * time.Millisecond)
+				if _, err := os.Stat(output); !os.IsNotExist(err) {
+					t.Fatalf("cancelled call published: %v", err)
+				}
+				select {
+				case response := <-responses:
+					t.Fatalf("response after cancellation: %#v", response)
+				default:
+				}
+				// The same connection must be able to execute a fresh valid
+				// business request after its cancelled operation has exited.
+				normalOutput := filepath.Join(root, "evidence", "normal.json")
+				send(map[string]interface{}{"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": map[string]interface{}{
+					"name": "search_patents", "arguments": SearchArgs{Keywords: "ta=fixture", MaxResults: 101,
+						PubDateBefore: "20250101", WorkspaceRoot: root, OutputFile: normalOutput}}})
+				resumed := receive()
+				encoded, _ := json.Marshal(resumed.Result)
+				var result ToolResult
+				if err := json.Unmarshal(encoded, &result); err != nil || result.IsError || resumed.ID != float64(4) {
+					t.Fatalf("fresh business request after cancel: %s (%v)", encoded, err)
+				}
+				if _, err := os.Stat(normalOutput); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				response := receive()
+				encoded, _ := json.Marshal(response.Result)
+				var result ToolResult
+				if err := json.Unmarshal(encoded, &result); err != nil {
+					t.Fatal(err)
+				}
+				if result.IsError != (mode != "normal" && mode != "abstract_normal") {
+					t.Fatalf("mode %s error=%t result=%s", mode, result.IsError, encoded)
+				}
+				if time.Since(started) > time.Second {
+					t.Fatal("whole-call deadline exceeded")
+				}
+				if mode == "abstract_deadline" {
+					if providerCalls.Load() != 2 {
+						t.Fatal("both abstract batches not exercised")
+					}
+					if _, err := os.Stat(output); !os.IsNotExist(err) {
+						t.Fatal("partial abstracts published as complete")
+					}
+				} else {
+					data, err := os.ReadFile(output)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if mode == "abstract_normal" {
+						var abstracts abstractEvidence
+						if err := json.Unmarshal(data, &abstracts); err != nil {
+							t.Fatal(err)
+						}
+						if len(abstracts.Results) != 101 || len(abstracts.Batches) != 2 {
+							t.Fatal("normal abstract batches incomplete")
+						}
+					}
+					var evidence SearchOutput
+					if err := json.Unmarshal(data, &evidence); err != nil {
+						t.Fatal(err)
+					}
+					if mode == "normal" && (len(evidence.Results) != 101 || evidence.ProviderCallsUsed != 2) {
+						t.Fatalf("normal pagination incomplete: %#v", evidence)
+					}
+					if mode == "pagination_deadline" && (evidence.Status != "partial" || len(evidence.Results) != 100) {
+						t.Fatal("partial first range lost or reported complete")
+					}
+					if (mode == "authentication_deadline" || mode == "retry_deadline") && evidence.Status != "failed" {
+						t.Fatal("deadline misreported as successful/zero-result")
+					}
+				}
+			}
+			if mode == "authentication_deadline" && providerCalls.Load() != 0 {
+				t.Fatal("provider called after authentication deadline")
+			}
+			if mode == "retry_deadline" && providerCalls.Load() != 1 {
+				t.Fatal("retry escaped original deadline/cancellation")
+			}
+			if mode == "cancel_backoff" && providerCalls.Load() != 3 {
+				t.Fatal("cancelled retry continued or fresh pagination missing")
+			}
+			if mode == "pagination_deadline" && authCalls.Load() != 2 {
+				t.Fatal("pagination/authentication path not exercised")
+			}
+			if mode == "fulltext_cancel" && (claimsCalls.Load() != 1 || descriptionCalls.Load() != 0) {
+				t.Fatal("fulltext cancellation did not bound all constituent requests")
+			}
+			stateAfter, err := os.ReadFile(statePath)
+			if err != nil || string(stateAfter) != string(stateBefore) {
+				t.Fatal("input state changed")
+			}
+		})
+	}
+}
+
+func TestToolBudgetAndCancelledPublication(t *testing.T) {
+	for _, value := range []string{"", "invalid", "100", "-1", "NaN", "Inf"} {
+		t.Setenv("EPO_TOOL_TIMEOUT_SECONDS", value)
+		if budget := toolTimeout(); budget != 55*time.Second {
+			t.Fatalf("%s: %v", value, budget)
+		}
+	}
+	t.Setenv("EPO_TOOL_TIMEOUT_SECONDS", "0.1")
+	if toolTimeout() != 100*time.Millisecond {
+		t.Fatal("short configured budget")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	called := false
+	err := publishForRequest(ctx, func() error { called = true; return nil }, true)
+	if !errors.Is(err, context.Canceled) || called {
+		t.Fatal("cancelled request published a failure receipt")
+	}
 }

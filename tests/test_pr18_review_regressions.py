@@ -143,7 +143,9 @@ class PR18ReviewRegressions(unittest.TestCase):
             self.assertEqual(prepared.returncode, 0, prepared.stdout + prepared.stderr)
             suggestion = payload["suggestions"][0]
             lines.extend(["", "### 后续检索建议", "", "#### " + suggestion["search_purpose"], "目标特征：" + "、".join(suggestion["target_features"]), "中文检索式：", "```text", suggestion["query_zh"], "```", "英文检索式：", "```text", suggestion["query_en"], "```"])
-        lines.extend(["", "## 最终结论", "全文获取失败事实不构成可引证现有技术；当前结果仅覆盖选定材料。", "", "<!-- REPORT_END -->", ""])
+        from scripts import report_semantics
+        projection = dispatch["role_io"]["report_semantics"]
+        lines.extend(["", report_semantics.evidence_markdown(projection), "", report_semantics.conclusion_markdown(projection), "", "<!-- REPORT_END -->", ""])
         (fixture.case / dispatch["draft_file"]).write_text("\n".join(lines))
 
     def test_legacy_failure_dispatch_supports_report_without_rewriting_old_attempt(self):

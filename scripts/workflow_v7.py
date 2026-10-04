@@ -7,6 +7,7 @@ does not reinterpret or rewrite a contract-6 attempt or its result bytes.
 
 from __future__ import annotations
 
+import copy
 import re
 import hashlib
 import importlib.util
@@ -94,6 +95,8 @@ def _legacy_extension(task_key: str, task: object) -> bool:
             isinstance(task.get("reply_round_id"), str)
             or task_key.startswith(("reply-", "case-document:", "amendment-review:"))
             or task.get("mode") == "proactive_amendment"
+            or (task_key == "proactive_amended_claims" and task.get("agent") == "fetch"
+                and task.get("mode") == "proactive_amended_claims")
         )
     )
 
@@ -340,6 +343,18 @@ def _local_target_pdf_review_options(state: Mapping[str, Any]) -> list[tuple[str
     return options
 
 
+def required_obligation_ids(state: Mapping[str, Any]) -> list[str]:
+    coordination = state.get("coordination", {})
+    obligations = coordination.get("obligations", {}) if isinstance(coordination, Mapping) else {}
+    return sorted(
+        key for key, item in obligations.items()
+        if isinstance(item, Mapping) and (
+            item.get("status") not in OBLIGATION_TERMINAL
+            or (item.get("required_by") == "user_explicit_all" and item.get("action") in {"fetch", "compare"} and item.get("status") not in {"fulfilled", "withdrawn"})
+        )
+    ) if isinstance(obligations, Mapping) else []
+
+
 def readiness(state: Mapping[str, Any]) -> dict[str, Any]:
     """Project legal next steps separately from user-obligation completion.
 
@@ -351,14 +366,7 @@ def readiness(state: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(coordination, Mapping):
         return {"status": "legacy", "ready": [], "waiting": [], "blockers": []}
     obligations = coordination.get("obligations", {})
-    required = [
-        key for key, item in obligations.items()
-        if isinstance(item, Mapping)
-        and (
-            item.get("status") not in OBLIGATION_TERMINAL
-            or (item.get("required_by") == "user_explicit_all" and item.get("action") in {"fetch", "compare"} and item.get("status") not in {"fulfilled", "withdrawn"})
-        )
-    ] if isinstance(obligations, Mapping) else []
+    required = required_obligation_ids(state)
     tasks = state.get("tasks", {})
     running = state.get("running_tasks", [])
     waiting = [f"runtime:{item.get('task_key')}/{item.get('attempt_id')}" for item in running if isinstance(item, Mapping)] if isinstance(running, list) else []
@@ -674,7 +682,8 @@ def _selected_task(root: Path, state: Mapping[str, Any], agent: str, *, task_key
         raise ValueError("tasks are missing")
     matches: list[tuple[str, Mapping[str, Any]]] = []
     for key, task in tasks.items():
-        if isinstance(key, str) and isinstance(task, Mapping) and task.get("agent") == agent and task.get("selected_attempt"):
+        if (isinstance(key, str) and isinstance(task, Mapping) and task.get("agent") == agent
+                and task.get("selected_attempt") and not _legacy_extension(key, task)):
             if task_key is None or key == task_key:
                 matches.append((key, task))
     if len(matches) != 1:
@@ -780,10 +789,7 @@ def report_context(state: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(coordination, Mapping):
         raise ValueError("Report coordination state is missing")
     obligations = coordination.get("obligations", {})
-    required = sorted(
-        key for key, value in obligations.items()
-        if isinstance(value, Mapping) and value.get("status") not in OBLIGATION_TERMINAL
-    ) if isinstance(obligations, Mapping) else []
+    required = required_obligation_ids(state)
     summary = {
         "current_intent": coordination.get("intent", {}).get("current"),
         "materials": coordination.get("materials", {}),
@@ -1121,11 +1127,28 @@ def derive_role_io(root: Path, state: Mapping[str, Any], agent: str, request: Ma
         if agent == "report":
             judge_binding = selected("judge", request.get("judge_task_key"))
             judge = json.loads((root / judge_binding["path"]).read_text(encoding="utf-8"))
+            feature_binding = selected("feature", request.get("feature_task_key"))
+            feature = json.loads((root / feature_binding["path"]).read_text(encoding="utf-8"))
+            semantics_spec = importlib.util.spec_from_file_location(
+                "v7_report_semantics", Path(__file__).with_name("report_semantics.py")
+            )
+            assert semantics_spec and semantics_spec.loader
+            semantics = importlib.util.module_from_spec(semantics_spec)
+            semantics_spec.loader.exec_module(semantics)
+            extra_io["report_semantics"] = semantics.build_projection(feature, judge, compare_records)
+            extra_io["report_validation_context"] = copy.deepcopy({
+                key: state.get(key) for key in (
+                    "coverage_gap_exists", "search_gap_exists", "gap_source_routes",
+                    "search_source_priority", "rounds", "paper_rounds", "documents",
+                    "review_support_documents", "search_loops", "paper_search_loops",
+                )
+            })
             extra_io["failure_disclosure"] = _failure_disclosure_rules().build_failure_disclosure(root, state, judge)
             for key, task in tasks.items() if isinstance(tasks, Mapping) else []:
                 if (
                     isinstance(task, Mapping) and task.get("selected_attempt")
                     and task.get("agent") in {"fetch", "search", "screen", "paper", "pscreen"}
+                    and not _legacy_extension(str(key), task)
                 ):
                     selected(task["agent"], key)
             target = state.get("target_patent")
@@ -1166,7 +1189,8 @@ def derive_role_io(root: Path, state: Mapping[str, Any], agent: str, request: Ma
         if isinstance(current, Mapping) and current.get("search_goal") == "gap_search":
             tasks = state.get("tasks", {})
             for key, task in tasks.items() if isinstance(tasks, Mapping) else []:
-                if isinstance(task, Mapping) and task.get("agent") == "compare" and task.get("selected_attempt"):
+                if (isinstance(task, Mapping) and task.get("agent") == "compare" and task.get("selected_attempt")
+                        and not _legacy_extension(str(key), task)):
                     selected("compare", key)
         for other_round, round_state in rounds.items() if isinstance(rounds, Mapping) else []:
             if other_round == current_round or not isinstance(round_state, Mapping):

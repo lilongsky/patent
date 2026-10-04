@@ -601,6 +601,7 @@ print(json.dumps(m.prepare_current_report_manifest(
             "",
             "## 检索", "",
             "本回放复用了已选 Fetch 全文，完成了 Compare、Judge 和材料义务记录；未模拟 Search、Screen 或 provider 检索。",
+            extra_sentence,
             "",
         ]
         if follow_up["required"]:
@@ -612,12 +613,10 @@ print(json.dumps(m.prepare_current_report_manifest(
                 "中文检索式：", "", "```text", suggestion["query_zh"], "```", "",
                 "英文检索式：", "", "```text", suggestion["query_en"], "```", "",
             ])
-        lines.extend([
-            "## 最终结论", "",
-            "当前结果仅覆盖本次选定材料。仍有明确 Fetch 义务待完成，因此该回放保留为阶段结果。",
-            *([extra_sentence] if extra_sentence else []),
-            "", "<!-- REPORT_END -->", "",
-        ])
+        from scripts import report_semantics
+        projection = dispatch["role_io"]["report_semantics"]
+        lines.extend(["", report_semantics.evidence_markdown(projection), "",
+                      report_semantics.conclusion_markdown(projection), "", "<!-- REPORT_END -->", ""])
         (self.case / dispatch["draft_file"]).write_text("\n".join(lines), encoding="utf-8")
         check = subprocess.run(
             [
