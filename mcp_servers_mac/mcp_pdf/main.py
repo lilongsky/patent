@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PDF Extractor MCP Server - Extract text from PDF files using PyMuPDF"""
+"""PDF Extractor MCP Server - Extract text from PDF files using pypdf"""
 
 import asyncio
 import json
@@ -8,15 +8,14 @@ from typing import Optional
 
 
 def extract_pdf_text(file_path: str) -> str:
-    """Extract text from PDF file using PyMuPDF (sync, PyMuPDF is not async)"""
-    import fitz  # PyMuPDF
-    doc = fitz.open(file_path)
+    """Extract text from PDF file using pypdf"""
+    from pypdf import PdfReader
+    reader = PdfReader(file_path)
     full_text = ""
-    for page in doc:
-        text = page.get_text()
+    for page in reader.pages:
+        text = page.extract_text() or ""
         if text:
             full_text += text + "\n"
-    doc.close()
     return full_text
 
 
@@ -32,7 +31,7 @@ async def handle_request(request: dict) -> Optional[dict]:
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "PDF Extractor (PyMuPDF)", "version": "1.0.0"}
+                "serverInfo": {"name": "PDF Extractor (pypdf)", "version": "1.0.0"}
             }
         }
 
@@ -44,7 +43,7 @@ async def handle_request(request: dict) -> Optional[dict]:
                 "tools": [
                     {
                         "name": "extract_pdf_text",
-                        "description": "Extract text from PDF file using PyMuPDF. Args: file_path (str, absolute path to PDF). Returns empty string for scanned image PDFs.",
+                        "description": "Extract text from PDF file using pypdf. Args: file_path (str, absolute path to PDF). Returns empty string for scanned image PDFs.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {

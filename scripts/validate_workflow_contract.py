@@ -586,9 +586,20 @@ def validate_contract() -> list[str]:
             entry = configured.get(role)
             require(isinstance(entry, dict), f"{profile_path}: missing agent entry {role!r}", errors)
             if isinstance(entry, dict):
-                expected = str((AGENTS_DIR / f"{role}.toml").resolve())
-                require(entry.get("config_file") == expected, f"{profile_path}: {role} must reference {expected}", errors)
-                require(Path(expected).is_file(), f"{profile_path}: {role} config_file is missing", errors)
+                expected_path = (AGENTS_DIR / f"{role}.toml").resolve()
+                configured_value = entry.get("config_file")
+                configured_path = None
+                if isinstance(configured_value, str) and configured_value.strip():
+                    configured_path = Path(configured_value)
+                    if not configured_path.is_absolute():
+                        configured_path = profile_path.parent / configured_path
+                    configured_path = configured_path.resolve()
+                require(
+                    configured_path == expected_path,
+                    f"{profile_path}: {role} must reference {expected_path} (resolved relative to the profile)",
+                    errors,
+                )
+                require(expected_path.is_file(), f"{profile_path}: {role} config_file is missing", errors)
     require(profile.get("mcp_servers", {}).get("epo", {}).get("tools", {}).get("get_usage_stats", {}).get("approval_mode") == "approve",
             f"{profile_path}: EPO approval stanza changed", errors)
     require(profile.get("mcp_servers", {}).get("PaddleOCR-VL", {}).get("tools", {}).get("paddleocr_vl", {}).get("approval_mode") == "approve",
@@ -649,7 +660,7 @@ def validate_contract() -> list[str]:
 
     markers = {
         "AGENTS.md": [
-            "CODEX_HOME=/Users/longskyli/.codex-patent-cli codex --profile patent",
+            "CODEX_HOME=$HOME/.codex-patent-cli codex --profile patent",
             ".codex/agents/coordinator.toml", "workspace_root", "selected pointers",
             "MCP launchers bind only the caller root", "user_authorized_override", "attempt_copy", "manual_accept",
             "any specialist whose current task can materially use them", "never a fixed role list",
@@ -910,7 +921,7 @@ def validate_contract() -> list[str]:
     require("/回案文件/" in read(".gitignore"), ".gitignore: missing exact root-scoped 回案文件 ignore rule", errors)
     require("OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true opencode" in read("README.md"), "README.md: must document OpenCode startup", errors)
     require("claude --agent coordinator" in read("README.md"), "README.md: must document Claude coordinator startup", errors)
-    require("CODEX_HOME=/Users/longskyli/.codex-patent-cli codex --profile patent" in read("README.md"), "README.md: must document Codex startup", errors)
+    require("CODEX_HOME=$HOME/.codex-patent-cli codex --profile patent" in read("README.md"), "README.md: must document Codex startup", errors)
     return errors
 def load_json(path: Path, errors: list[str]) -> dict | None:
     try:

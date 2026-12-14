@@ -119,7 +119,7 @@ python3 scripts/prepare_proactive_amendment_inputs.py \
 `proactive_amended_claims` Fetch attempt；主动 pre-review 也复用普通
 `amendment-review` task，不读取 OA 或申请人意见。普通审查和 reply 流程继续使用各自原有入口。
 
-Codex 以 `CODEX_HOME=/Users/longskyli/.codex-patent-cli codex --profile patent` 启动。每个角色始终请求自己的 `patent.<role>` 别名；LiteLLM 在别名内部按数据库顺序执行跨模型、跨供应商降级。Codex MCP 只由仓库内 `.codex/config.toml` 管理，CC Switch 中所有 Codex MCP 开关必须保持关闭。若路由最终失败并返回 coordinator，该 attempt 终止；后续重试必须创建新 attempt，并继续使用同一角色别名。业务、validator、路径/hash/provenance 或 MCP/tool 失败不触发模型路由降级。
+Codex 以 `CODEX_HOME=$HOME/.codex-patent-cli codex --profile patent` 启动。每个角色始终请求自己的 `patent.<role>` 别名；LiteLLM 在别名内部按数据库顺序执行跨模型、跨供应商降级。Codex MCP 只由仓库内 `.codex/config.toml` 管理，CC Switch 中所有 Codex MCP 开关必须保持关闭。若路由最终失败并返回 coordinator，该 attempt 终止；后续重试必须创建新 attempt，并继续使用同一角色别名。业务、validator、路径/hash/provenance 或 MCP/tool 失败不触发模型路由降级。
 
 ## MCP 配置
 
@@ -251,7 +251,7 @@ go build -o epo-ops-mcp .
 
 ```bash
 # Codex
-CODEX_HOME=/Users/longskyli/.codex-patent-cli codex --profile patent
+CODEX_HOME=$HOME/.codex-patent-cli codex --profile patent
 
 # Claude Code
 claude --agent coordinator --effort high
@@ -357,3 +357,9 @@ python3 scripts/validate_workflow_contract.py --workspace
 ```
 
 完整调度契约以 `AGENTS.md`、`.codex/config.toml`、`.codex/agents/`、`.agents/skills/` 和 `docs/migration-map.md` 为准；Codex MCP server 注册只以项目配置为准，profile 仅提供 tool approval。
+
+## License & Commercial Use
+
+本项目（`main` 与 `runtime/claudecode` 分支）在 **[PolyForm Noncommercial License 1.0.0](LICENSE)** 下提供非商业用途免费使用；**商业用途需另行获得 Changtian Li（`30872743+lilongsky@users.noreply.github.com`）的书面商业授权**，详见 [LICENSE](LICENSE)。
+
+第三方项目与依赖声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。其中 `annas-mcp` 为可选外部二进制组件，**未随本仓库打包分发**；若用户自行安装或启用，须自行确保遵守所有适用法律法规及第三方服务条款。

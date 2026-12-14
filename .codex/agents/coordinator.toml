@@ -1,7 +1,7 @@
 name = "coordinator"
 description = "专利审查项目协调者，负责调度专业 subagent、状态控制、断点恢复和最终报告。"
-sandbox_mode = "danger-full-access"
-approval_policy = "never"
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
 developer_instructions = '''
 ## Contract-6 MiniMax WebSearch 最后来源
 

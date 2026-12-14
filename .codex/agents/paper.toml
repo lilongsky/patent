@@ -2,8 +2,8 @@ name = "paper"
 description = "论文检索专家 - 使用 AMiner 检索论文并补齐可筛选元数据"
 model = "patent.paper"
 model_reasoning_effort = "xhigh"
-sandbox_mode = "danger-full-access"
-approval_policy = "never"
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
 web_search = "disabled"
 features = { multi_agent = false, plugins = false, apps = false, remote_plugin = false }
 
@@ -178,13 +178,13 @@ shell/exec_command 仅用于创建本轮输出目录，不得用 shell 重定向
 command = "/opt/homebrew/bin/python3"
 enabled = false
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "deepseek",
   "--",
-  "/Users/longskyli/.local/bin/uv",
+  "uv",
   "run",
   "--directory",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/deepseek_ocr_lmstudio",
+  "mcp_servers_mac/deepseek_ocr_lmstudio",
   "python",
   "main.py",
 ]
@@ -205,13 +205,13 @@ omit_tools_from = ["deferred"]
 command = "/opt/homebrew/bin/python3"
 enabled = false
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "paddleocr",
   "--",
-  "/Users/longskyli/.local/bin/uv",
+  "uv",
   "run",
   "--directory",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/paddleocr_direct",
+  "mcp_servers_mac/paddleocr_direct",
   "python",
   "main.py",
 ]
@@ -227,12 +227,12 @@ env_vars = [
 omit_tools_from = ["deferred"]
 
 [mcp_servers.aminer_mcp]
-command = "/Users/longskyli/.local/bin/uv"
+command = "uv"
 enabled = true
 args = [
   "run",
   "--directory",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac",
+  "mcp_servers_mac",
   "python",
   "aminer_mcp/main.py",
 ]
@@ -243,10 +243,10 @@ omit_tools_from = ["deferred"]
 command = "/opt/homebrew/bin/python3"
 enabled = false
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "anna",
   "--",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/annas-mcp/annas-mcp",
+  "mcp_servers_mac/annas-mcp/annas-mcp",
   "mcp",
 ]
 env_vars = ["ANNAS_BASE_URL", "ANNAS_SECRET_KEY"]
@@ -256,10 +256,10 @@ omit_tools_from = ["deferred"]
 command = "/opt/homebrew/bin/python3"
 enabled = false
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "epo",
   "--",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/epo-ops-mcp/epo-ops-mcp",
+  "mcp_servers_mac/epo-ops-mcp/epo-ops-mcp",
 ]
 env_vars = ["EPO_CLIENT_KEY", "EPO_CLIENT_SECRET"]
 omit_tools_from = ["deferred"]
@@ -268,10 +268,10 @@ omit_tools_from = ["deferred"]
 command = "/opt/homebrew/bin/python3"
 enabled = false
 args = [
-  "/Users/longskyli/Desktop/Codex/patent/scripts/mcp_launcher.py",
+  "scripts/mcp_launcher.py",
   "patsnap",
   "--",
-  "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp",
+  "mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp",
 ]
 env_vars = ["PATSNAP_API_KEY"]
 omit_tools_from = ["deferred"]

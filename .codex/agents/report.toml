@@ -2,8 +2,8 @@ name = "report"
 description = "专利报告撰写员 - 忠实汇集 selected 证据和结论并撰写最终中文 Markdown"
 model = "patent.report"
 model_reasoning_effort = "max"
-sandbox_mode = "danger-full-access"
-approval_policy = "never"
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
 developer_instructions = '''
 ## Codex role boundary
 

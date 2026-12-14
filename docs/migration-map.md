@@ -6,7 +6,7 @@
 
 | 内容 | 当前唯一权威源 | 约束 |
 | --- | --- | --- |
-| 顶层会话 | `CODEX_HOME=/Users/longskyli/.codex-patent-cli codex --profile patent` | 顶层角色固定为 `coordinator` |
+| 顶层会话 | `CODEX_HOME=$HOME/.codex-patent-cli codex --profile patent` | 顶层角色固定为 `coordinator` |
 | 角色合同 | `.codex/agents/*.toml` | 13 个 TOML 必须可由 `tomllib` 解析；正文自包含 |
 | profile | `.codex-cli/patent.config.toml` | 保存 profile、agent 注册和 MCP tool approval；不声明 MCP server 的 command/args/env/path |
 | 业务 Skills | `.agents/skills/<skill>/` | 三项均为真实目录，不是软链接；每项只有一个 `SKILL.md` |

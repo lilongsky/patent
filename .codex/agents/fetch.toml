@@ -2,8 +2,8 @@ name = "fetch"
 description = "专利全文获取专家 - 获取或正规化单篇目标专利、对比专利、论文、外部文献或审查辅助材料"
 model = "patent.fetch"
 model_reasoning_effort = "max"
-sandbox_mode = "danger-full-access"
-approval_policy = "never"
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
 
 developer_instructions = '''
 ### Contract-6 WebSearch candidate Fetch
