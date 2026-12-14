@@ -16,4 +16,4 @@ R9 的真实 CLI 链先接受 Paper/PScreen 并保留 F3 residual，再由 Paten
 uv run --no-project --with pytest --with pytest-subtests --with httpx --with python-dotenv --with markdownify --with warcio python -m pytest -q -rs --tb=short
 ```
 
-结果：**1,394 passed，1 skipped，888 subtests passed**，耗时 238.30 秒。唯一跳过项为 `tests/test_paper_provenance_rejection.py:574` 的开发专用真实审计样本。完整日志见 `/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round2-release.log`；隔离审计记录见 `/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round2-isolation-checks.json`。
+结果：**1,394 passed，1 skipped，888 subtests passed**，耗时 238.30 秒。唯一跳过项为 `tests/test_paper_provenance_rejection.py:574` 的开发专用真实审计样本。完整日志见 `/path/to/patent-redesign-isolation/pr16-round2-release.log`；隔离审计记录见 `/path/to/patent-redesign-isolation/pr16-round2-isolation-checks.json`。

@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import copy
+import os
 import shutil
 import subprocess
 import sys
@@ -25,8 +26,7 @@ RECOVERY_SCRIPT = ROOT / "scripts" / "recovery_checkpoint.py"
 WORKSPACE = ROOT / "workspace"
 CASE_ROOT = WORKSPACE / "websearch-repair-replay-CN116127932A-20260917"
 REAL_SESSION = Path(
-    "/Users/longskyli/.codex-patent-cli/sessions/2026/09/18/"
-    "rollout-2026-09-18T18-09-59-01a0b3fe-8df2-7b33-9cc6-ba683322025a.jsonl"
+    os.environ.get("PATENT_REAL_AUDIT_SESSION", "/path/to/local/codex-session")
 )
 REAL_ATTEMPT = CASE_ROOT / "attempts/paper_round_001/attempt_002"
 

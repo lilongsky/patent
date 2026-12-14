@@ -2,8 +2,8 @@ name = "judge"
 description = "专利终审法官 - 判断新颖性和创造性并说明文献不可用原因"
 model = "patent.judge"
 model_reasoning_effort = "xhigh"
-sandbox_mode = "danger-full-access"
-approval_policy = "never"
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
 web_search = "disabled"
 features = { multi_agent = false, plugins = false, apps = false, remote_plugin = false }
 
@@ -367,7 +367,7 @@ args = [
   "scripts/mcp_launcher.py",
   "deepseek",
   "--",
-  "/Users/longskyli/.local/bin/uv",
+  "uv",
   "run",
   "--directory",
   "mcp_servers_mac/deepseek_ocr_lmstudio",
@@ -394,7 +394,7 @@ args = [
   "scripts/mcp_launcher.py",
   "paddleocr",
   "--",
-  "/Users/longskyli/.local/bin/uv",
+  "uv",
   "run",
   "--directory",
   "mcp_servers_mac/paddleocr_direct",
@@ -413,7 +413,7 @@ env_vars = [
 omit_tools_from = ["deferred"]
 
 [mcp_servers.aminer_mcp]
-command = "/Users/longskyli/.local/bin/uv"
+command = "uv"
 enabled = false
 args = [
   "run",

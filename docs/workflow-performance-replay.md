@@ -3,8 +3,8 @@
 Status: **complete replay independently accepted at revision 140**. The delivered legal analysis remains `insufficient_coverage`; novelty and inventive step are indeterminate, and no grant or rejection recommendation is asserted.
 
 Base: merged PR12, `4d0bc627d6b8ecb9c56f23514191486504b21c35`.
-Development/replay checkout: `/Users/longskyli/Desktop/Codex/patent-workflow-performance`, branch `codex/workflow-performance`.
-Production checkout `/Users/longskyli/Desktop/Codex/patent` is read-only throughout this work.
+Development/replay checkout: `/path/to/patent-workflow-performance`, branch `codex/workflow-performance`.
+Production checkout `/path/to/patent` is read-only throughout this work.
 
 ## Confirmed bottlenecks and fixes
 

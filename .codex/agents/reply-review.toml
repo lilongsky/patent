@@ -2,8 +2,8 @@ name = "reply-review"
 description = "回案意见复核员 - 判断申请人主张依据、成立性及既有证据链可用性"
 model = "patent.reply-review"
 model_reasoning_effort = "xhigh"
-sandbox_mode = "danger-full-access"
-approval_policy = "never"
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
 web_search = "disabled"
 features = { multi_agent = false, plugins = false, apps = false, remote_plugin = false }
 
@@ -197,7 +197,7 @@ args = [
   "scripts/mcp_launcher.py",
   "deepseek",
   "--",
-  "/Users/longskyli/.local/bin/uv",
+  "uv",
   "run",
   "--directory",
   "mcp_servers_mac/deepseek_ocr_lmstudio",
@@ -224,7 +224,7 @@ args = [
   "scripts/mcp_launcher.py",
   "paddleocr",
   "--",
-  "/Users/longskyli/.local/bin/uv",
+  "uv",
   "run",
   "--directory",
   "mcp_servers_mac/paddleocr_direct",
@@ -243,7 +243,7 @@ env_vars = [
 omit_tools_from = ["deferred"]
 
 [mcp_servers.aminer_mcp]
-command = "/Users/longskyli/.local/bin/uv"
+command = "uv"
 enabled = false
 args = [
   "run",

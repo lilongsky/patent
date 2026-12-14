@@ -117,7 +117,7 @@ python3 scripts/prepare_proactive_amendment_inputs.py \
 `proactive_amended_claims` Fetch attempt；主动 pre-review 也复用普通
 `amendment-review` task，不读取 OA 或申请人意见。普通审查和 reply 流程继续使用各自原有入口。
 
-桌面双击 `启动ccLoad.command` 只启动 ccLoad。需要进入 patent 时，以 `./scripts/start_patent_codex.sh` 启动 Codex；在本项目目录内直接运行 `codex` 也使用同一入口。该入口加载独立的 `~/.config/patent-ccload/patent.env`（`CCLOAD_API_KEY`，权限 `600`）和项目 MCP 环境。客户端直接连接 `http://127.0.0.1:8080/v1`，使用 Responses 协议。启动器每次从 profile 中实际配置的 `model_catalog_json` 读取外部 catalog，按 `.codex/model-tool-policy.json` 生成被 Git 忽略的 `.local/runtime/patent-ccload-model-catalog.json`，再把该 checkout-local projection 传给 Codex；不会改写共享 profile catalog。普通 checkout 保留 source `CODEX_HOME` 及其会话历史，并在同一目录生成按 checkout 区分的 `patent-runtime-<hash>.config.toml`，将角色路径解析到当前 checkout；原有 `patent.config.toml` symlink 保持不变。worktree 使用 checkout-local 隔离 `CODEX_HOME`。ccLoad 停止时先运行 `/Users/longskyli/Desktop/ccLoad/start.sh`。每个角色始终请求自己的 `patent.<role>` 别名；ccLoad 在别名内部按配置的渠道优先级执行跨模型、跨供应商降级。Codex MCP 只由仓库内 `.codex/config.toml` 管理，CC Switch 中所有 Codex MCP 开关必须保持关闭。若路由最终失败并返回 coordinator，该 attempt 终止；后续重试必须创建新 attempt，并继续使用同一角色别名。业务、validator、路径/hash/provenance 或 MCP/tool 失败不触发模型路由降级。
+桌面双击 `启动ccLoad.command` 只启动 ccLoad。需要进入 patent 时，以 `./scripts/start_patent_codex.sh` 启动 Codex；在本项目目录内直接运行 `codex` 也使用同一入口。该入口加载独立的 `~/.config/patent-ccload/patent.env`（`CCLOAD_API_KEY`，权限 `600`）和项目 MCP 环境。客户端直接连接 `http://127.0.0.1:8080/v1`，使用 Responses 协议。启动器每次从 profile 中实际配置的 `model_catalog_json` 读取外部 catalog，按 `.codex/model-tool-policy.json` 生成被 Git 忽略的 `.local/runtime/patent-ccload-model-catalog.json`，再把该 checkout-local projection 传给 Codex；不会改写共享 profile catalog。普通 checkout 保留 source `CODEX_HOME` 及其会话历史，并在同一目录生成按 checkout 区分的 `patent-runtime-<hash>.config.toml`，将角色路径解析到当前 checkout；原有 `patent.config.toml` symlink 保持不变。worktree 使用 checkout-local 隔离 `CODEX_HOME`。ccLoad 停止时先运行 `/path/to/ccload/start.sh`。每个角色始终请求自己的 `patent.<role>` 别名；ccLoad 在别名内部按配置的渠道优先级执行跨模型、跨供应商降级。Codex MCP 只由仓库内 `.codex/config.toml` 管理，CC Switch 中所有 Codex MCP 开关必须保持关闭。若路由最终失败并返回 coordinator，该 attempt 终止；后续重试必须创建新 attempt，并继续使用同一角色别名。业务、validator、路径/hash/provenance 或 MCP/tool 失败不触发模型路由降级。
 
 ## MCP 配置
 
@@ -182,21 +182,21 @@ PatSnap 已停用。本节只保留旧 evidence 的读取和离线测试说明�
 构建独立 Go stdio MCP：
 
 ```bash
-go build -C /Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/patsnap-search-mcp -o /Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp .
+go build -C /path/to/patent/mcp_servers_mac/patsnap-search-mcp -o /path/to/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp .
 ```
 
 运行环境读取 `PATSNAP_API_KEY`、可选的 `PATSNAP_P002_CALL_CAP` 和工具参数 `workspace_root`。`workspace_root` 必须是调用者根下的绝对案件路径并含 `workflow_state.json`。API Key 唯一填写位置是 `.codex/mcp.local.env`；项目级 `.codex/config.toml` 只声明变量名，不保存真实 key。修改 MCP 配置或本地环境文件后重启 Codex 会话。安全自检只启动本地二进制并请求 `initialize` / `tools/list`，不调用 provider：
 
 ```bash
-test -x /Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp
-test -d /Users/longskyli/Desktop/Codex/patent/workspace
+test -x /path/to/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp
+test -d /path/to/patent/workspace
 python3 - <<'PY'
 import json
 import os
 import subprocess
 
-binary = "/Users/longskyli/Desktop/Codex/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp"
-env = {**os.environ, "PATSNAP_API_KEY": "offline-placeholder", "MCP_CALLER_WORKSPACE_ROOT": "/Users/longskyli/Desktop/Codex/patent"}
+binary = "/path/to/patent/mcp_servers_mac/patsnap-search-mcp/patsnap-search-mcp"
+env = {**os.environ, "PATSNAP_API_KEY": "offline-placeholder", "MCP_CALLER_WORKSPACE_ROOT": "/path/to/patent"}
 proc = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
 
 def request(message):
@@ -383,3 +383,10 @@ python3 scripts/validate_workflow_contract.py --task "/absolute/path/to/workspac
 - 有关轮次、来源顺序、材料导入、候选身份解析、全文、比对、Judge 和 Report 的细节只维护在 `patent-workflow` 与各角色 routed references 中，不在 README 或每个角色 TOML 重复定义。
 - 角色自检只能依赖当前 assignment 指定的精确路径、输入和工具。协调者可读取必要的 selected 证据和任务日志用于监督与验收。不要扫描未授权文件，也不要通过修改运行中脚本绕过工程缺陷。
 - 静态 TOML/提示合同检查不得加载 provider 凭据、启动 MCP/provider，也不得读取全局 Codex/ccLoad 配置。
+
+## License & Commercial Use
+
+本项目（`main` 分支）基于 [PolyForm Noncommercial License 1.0.0](LICENSE) 发布，仅免费供**非商业用途**使用；任何商业使用均须向著作权人 **Changtian Li**（`30872743+lilongsky@users.noreply.github.com`）另行获取商业授权。第三方依赖与归属说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+- 可选的 `annas-mcp` 为未随仓库打包的外部二进制文件；如启用，用户须自行确保遵守适用的法律法规与相关服务条款。
+- 已归档的实验分支 `codex/langgraph-rewrite-baseline` 不属于 `main` 发布版本（仍包含对 `pymupdf` 的历史引用）。

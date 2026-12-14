@@ -140,12 +140,12 @@ automatic approval review for that invocation:
 Pass a prompt that uses an intentionally invalid URL when the smoke must stop
 before any provider request. `--approve-for-me` is invocation-local and must
 not be added to the project or global config; Codex does not allow combining
-it with `--sandbox`. A default non-interactive run that keeps
-`approval_policy = "never"` can reject an MCP call before the service sees it.
+it with `--sandbox`. A default non-interactive run that keeps a
+non-interactive `never` approval policy can reject an MCP call before the service sees it.
 
 The parent invocation remains the authority for approval and sandbox settings.
 In Codex 0.154.0, the role overlay projects only its bounded role fields; the
-`approval_policy = "never"` and `sandbox_mode = "danger-full-access"` lines in
+legacy `never` approval and full-access sandbox settings once used in
 the Fetch, Search, and other role TOMLs do not override a parent launched with
 `--approve-for-me`. That parent setting is propagated to the child as
 `approval_policy = "on-request"`, automatic review, and

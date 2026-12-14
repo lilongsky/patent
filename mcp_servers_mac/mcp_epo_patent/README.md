@@ -5,7 +5,7 @@
 ## 安装
 
 ```bash
-cd /Users/longskyli/Desktop/OpenCode/patent/mcp_servers_mac
+cd /path/to/patent/mcp_servers_mac
 uv sync
 ```
 
@@ -27,7 +27,7 @@ EPO_CLIENT_SECRET=your_client_secret
 ### 直接运行
 
 ```bash
-cd /Users/longskyli/Desktop/OpenCode/patent/mcp_servers_mac
+cd /path/to/patent/mcp_servers_mac
 EPO_CLIENT_KEY=xxx EPO_CLIENT_SECRET=xxx .venv/bin/python -m mcp_epo_patent.main
 ```
 

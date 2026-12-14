@@ -2,7 +2,7 @@
 
 ## 目标与工作区
 
-- 工作目录：`/Users/longskyli/Desktop/Codex/patent-minimax-websearch`
+- 工作目录：`/path/to/patent-minimax-websearch`
 - 分支：`codex/minimax-websearch-fallback`
 - 基线：`156a4c1`（创建时的 `runtime/codex`）
 - 修复 MiniMax `web_search` 的实际调用与错误呈现，并接入 patent 的最后检索来源。
@@ -91,7 +91,7 @@ uv run --cache-dir /private/tmp/patent-minimax-uv-cache \
 - 最终角色说明与查询停止规则收尾后，Web fallback 定向复测再次通过：**30 passed，10 subtests passed**。
 - `python3 scripts/validate_workflow_contract.py`：`workflow contract: OK`，退出码 `0`。
 - `git diff --check` 通过。
-- 原目录 `/Users/longskyli/Desktop/Codex/patent` 的 Git 状态仍干净；本次分支为 `codex/minimax-websearch-fallback`。
+- 原目录 `/path/to/patent` 的 Git 状态仍干净；本次分支为 `codex/minimax-websearch-fallback`。
 - `.codex/mcp.local.env` 权限为 `600`，并确认被 Git 忽略；临时检查记录同样未进入交付内容。
 
 ### PR #10 审查修复与回归

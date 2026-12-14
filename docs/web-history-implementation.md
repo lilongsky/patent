@@ -2,7 +2,7 @@
 
 ## Workspace and dependency
 
-- Workspace: `/Users/longskyli/Desktop/Codex/patent-web-history`
+- Workspace: `/path/to/patent-web-history`
 - Branch: `codex/web-history-evidence`
 - Base dependency: completed MiniMax commit `20c4c9c` from `codex/minimax-websearch-fallback`; the coordinator fast-forwarded this worktree before integration edits began. The dependency reports 899 passing tests and 669 passing subtests.
 - The coordinator owns planning, delegation, review and acceptance; luna max workers own implementation and tests.
@@ -91,7 +91,7 @@ Required negative cases include omitted new dispatch decisions, a missing or for
 - Latest full regression after the route-barrier fix: **960 tests passed**. The retained log is `workspace/web-history-development/attempts/history_closure_web_dispatch_tests/attempt_001/full-tests.log` (SHA-256 `d82927be9dd74d3a59c94e3fee8d0125ef361cf444fb3824cb211f025d314e36`). The preceding closure run passed 956 tests and 688 subtests; its log and earlier failed runs remain preserved under `attempts/history_closure_tests/attempt_001` in the development workspace.
 - Latest focused Web/history/dispatch acceptance: **103 tests passed**. This includes the 21 history acceptance tests covering actual Compare and Judge initialization/publication, Report manifest generation and Markdown validation, altered or missing history metadata, and an ordinary Judge with an empty history collection.
 - MiniMax/history/fallback specialization: **78 tests and 29 subtests passed**. Static workflow checks: **227 tests and 247 subtests passed**. The standalone workflow validator also returned `workflow contract: OK`.
-- The top-level runtime probe reached the native service's early URL validation using invocation-local `--approve-for-me`; this does not establish Fetch specialist usability. The default non-interactive `approval_policy = "never"` rejected the call before service execution. Project-level MCP registration is shared; Fetch-only use is a workflow rule, not runtime tool isolation.
+- The top-level runtime probe reached the native service's early URL validation using invocation-local `--approve-for-me`; this does not establish Fetch specialist usability. The default non-interactive `never` approval policy rejected the call before service execution. Project-level MCP registration is shared; Fetch-only use is a workflow rule, not runtime tool isolation.
 - A separate real-input run for `CN110192206A` uses `workspace/web-history-live-acceptance-CN110192206A`; its runtime logs and final acceptance status are recorded separately under `workspace/web-history-development/attempts/history_closure_livecase/attempt_001`. A deterministic test pass does not establish that this real case completed.
 
 ### Real-case runtime findings

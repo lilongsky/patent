@@ -1,5 +1,5 @@
 {
-  "source": "/Users/longskyli/Desktop/Codex/patent/workspace/CN116541649A",
+  "source": "/path/to/patent/workspace/CN116541649A",
   "purpose": "isolated legacy Fetch to v7 Compare replay",
   "files": {
     "task_info.json": {

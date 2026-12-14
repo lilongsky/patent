@@ -62,7 +62,7 @@ config_file = "../.codex/agents/reply-review.toml"
 description = "回案正文成文"
 config_file = "../.codex/agents/reply.toml"
 
-[projects."/Users/longskyli/Desktop/Codex/patent"]
+[projects."/path/to/patent"]
 trust_level = "trusted"
 
 [tui.model_availability_nux]

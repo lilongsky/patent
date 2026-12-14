@@ -1,5 +1,5 @@
-sandbox_mode = "danger-full-access"
-approval_policy = "never"
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
 
 [mcp_servers.DeepSeek-OCR-2]
 command = "/opt/homebrew/bin/python3"
@@ -7,7 +7,7 @@ args = [
   "scripts/mcp_launcher.py",
   "deepseek",
   "--",
-  "/Users/longskyli/.local/bin/uv",
+  "uv",
   "run",
   "--directory",
   "mcp_servers_mac/deepseek_ocr_lmstudio",
@@ -34,7 +34,7 @@ args = [
   "scripts/mcp_launcher.py",
   "paddleocr",
   "--",
-  "/Users/longskyli/.local/bin/uv",
+  "uv",
   "run",
   "--directory",
   "mcp_servers_mac/paddleocr_direct",
@@ -57,7 +57,7 @@ args = [
   "scripts/mcp_launcher.py",
   "aminer",
   "--",
-  "/Users/longskyli/.local/bin/uv",
+  "uv",
   "run",
   "--directory",
   "mcp_servers_mac",
@@ -107,7 +107,7 @@ args = [
   "scripts/mcp_launcher.py",
   "web_history",
   "--",
-  "/Users/longskyli/.local/bin/uv",
+  "uv",
   "run",
   "--directory",
   "mcp_servers_mac/web_history",

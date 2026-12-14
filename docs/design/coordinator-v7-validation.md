@@ -1,6 +1,6 @@
 # 协调者 v7 实施与验收
 
-本次实现位于独立工作目录 `/Users/longskyli/Desktop/Codex/patent-coordinator-redesign`，分支为 `codex/coordinator-redesign`。它使用 `/Users/longskyli/Desktop/Codex/patent-redesign-isolation/repo.git` 中的独立 Git 数据，保留实施开始时的工作文件快照作为基线 `b65bb86`。没有对实际运行目录 `Codex/patent` 执行写入、切换分支或运行测试。
+本次实现位于独立工作目录 `/path/to/patent-coordinator-redesign`，分支为 `codex/coordinator-redesign`。它使用 `/path/to/patent-redesign-isolation/repo.git` 中的独立 Git 数据，保留实施开始时的工作文件快照作为基线 `b65bb86`。没有对实际运行目录 `Codex/patent` 执行写入、切换分支或运行测试。
 
 ## 原问题与对应实现
 
@@ -43,9 +43,9 @@
 uv run --no-project --with pytest --with pytest-subtests --with httpx --with python-dotenv --with markdownify --with warcio python -m pytest -q -rs --tb=short
 ```
 
-round-2 全量结果：**1,394 passed，1 skipped，888 subtests passed**，耗时 238.30 秒。唯一跳过项为 `tests/test_paper_provenance_rejection.py:574` 的真实审计样本；该样本是开发专用 fixture。完整日志保存在 `/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round2-release.log`。
+round-2 全量结果：**1,394 passed，1 skipped，888 subtests passed**，耗时 238.30 秒。唯一跳过项为 `tests/test_paper_provenance_rejection.py:574` 的真实审计样本；该样本是开发专用 fixture。完整日志保存在 `/path/to/patent-redesign-isolation/pr16-round2-release.log`。
 
-53 份改动 tracked 和 3 份新增 untracked Python 文件（共 56 份）通过 AST 解析检查；`git diff --check` 通过。round-2 隔离审计记录保存在 `/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round2-isolation-checks.json`。
+53 份改动 tracked 和 3 份新增 untracked Python 文件（共 56 份）通过 AST 解析检查；`git diff --check` 通过。round-2 隔离审计记录保存在 `/path/to/patent-redesign-isolation/pr16-round2-isolation-checks.json`。
 
 ## Round 3 最终全量与隔离审计
 
@@ -55,9 +55,9 @@ round-3 全量命令仍为：
 uv run --no-project --with pytest --with pytest-subtests --with httpx --with python-dotenv --with markdownify --with warcio python -m pytest -q -rs --tb=short
 ```
 
-结果为 **1,398 passed，1 skipped，888 subtests passed**，耗时 297.67 秒。唯一跳过项仍是 `tests/test_paper_provenance_rejection.py:574` 的开发专用审计 fixture。日志：`/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round3-release.log`。
+结果为 **1,398 passed，1 skipped，888 subtests passed**，耗时 297.67 秒。唯一跳过项仍是 `tests/test_paper_provenance_rejection.py:574` 的开发专用审计 fixture。日志：`/path/to/patent-redesign-isolation/pr16-round3-release.log`。
 
-Round 3 隔离审计通过：生产 `runtime/codex` 分支、HEAD `4dc2ca0c8d48043ff6b4bab440837f09a1ed78ee`、Git 状态和 17 份基线文件均未变。两类可移植 fixture 共 16 份、841,106 bytes，与生产原件逐项字节和 SHA-256 一致。13 份 agent TOML 均解析成功，模型、effort、sandbox 与 approval 配置没有相对基线变化。58 份变动/新增 Python 文件（56 tracked、2 untracked）通过 AST 解析，`git diff --check` 通过。审计记录：`/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round3-isolation-checks.json`。
+Round 3 隔离审计通过：生产 `runtime/codex` 分支、HEAD `4dc2ca0c8d48043ff6b4bab440837f09a1ed78ee`、Git 状态和 17 份基线文件均未变。两类可移植 fixture 共 16 份、841,106 bytes，与生产原件逐项字节和 SHA-256 一致。13 份 agent TOML 均解析成功，模型、effort、sandbox 与 approval 配置没有相对基线变化。58 份变动/新增 Python 文件（56 tracked、2 untracked）通过 AST 解析，`git diff --check` 通过。审计记录：`/path/to/patent-redesign-isolation/pr16-round3-isolation-checks.json`。
 
 ## Round 4 focused regression
 
@@ -81,6 +81,6 @@ R14 四个场景和 R15 一个场景的逐项测试映射见 [round4 修复说�
 uv run --no-project --with pytest --with pytest-subtests --with httpx --with python-dotenv --with markdownify --with warcio python -m pytest -q -rs --tb=short
 ```
 
-结果：**1,403 passed，1 skipped，888 subtests passed**，耗时 **357.64 秒**。唯一 skip 为 `tests/test_paper_provenance_rejection.py:574`：real audit sample is a development-only fixture。日志位于 `/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round4-release.log`。
+结果：**1,403 passed，1 skipped，888 subtests passed**，耗时 **357.64 秒**。唯一 skip 为 `tests/test_paper_provenance_rejection.py:574`：real audit sample is a development-only fixture。日志位于 `/path/to/patent-redesign-isolation/pr16-round4-release.log`。
 
-Round 4 隔离审计通过：生产分支 `runtime/codex`、HEAD `4dc2ca0c8d48043ff6b4bab440837f09a1ed78ee`、生产 Git 状态及 17 份基线文件均未变化。16 份夹具原件合计 841,106 bytes，逐项 SHA-256/字节保持一致；13 份 agent TOML 解析成功，运行配置无变化。60 份 Python 文件通过 AST 检查（58 tracked changed、2 new untracked），`git diff --check` 通过。审计 JSON：`/Users/longskyli/Desktop/Codex/patent-redesign-isolation/pr16-round4-isolation-checks.json`。
+Round 4 隔离审计通过：生产分支 `runtime/codex`、HEAD `4dc2ca0c8d48043ff6b4bab440837f09a1ed78ee`、生产 Git 状态及 17 份基线文件均未变化。16 份夹具原件合计 841,106 bytes，逐项 SHA-256/字节保持一致；13 份 agent TOML 解析成功，运行配置无变化。60 份 Python 文件通过 AST 检查（58 tracked changed、2 new untracked），`git diff --check` 通过。审计 JSON：`/path/to/patent-redesign-isolation/pr16-round4-isolation-checks.json`。

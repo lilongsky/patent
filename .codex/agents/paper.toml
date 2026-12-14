@@ -2,8 +2,8 @@ name = "paper"
 description = "论文检索专家 - 使用 AMiner 检索论文并补齐可筛选元数据"
 model = "patent.paper"
 model_reasoning_effort = "xhigh"
-sandbox_mode = "danger-full-access"
-approval_policy = "never"
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
 web_search = "disabled"
 features = { multi_agent = false, plugins = false, apps = false, remote_plugin = false }
 
@@ -315,7 +315,7 @@ args = [
   "scripts/mcp_launcher.py",
   "deepseek",
   "--",
-  "/Users/longskyli/.local/bin/uv",
+  "uv",
   "run",
   "--directory",
   "mcp_servers_mac/deepseek_ocr_lmstudio",
@@ -342,7 +342,7 @@ args = [
   "scripts/mcp_launcher.py",
   "paddleocr",
   "--",
-  "/Users/longskyli/.local/bin/uv",
+  "uv",
   "run",
   "--directory",
   "mcp_servers_mac/paddleocr_direct",
@@ -367,7 +367,7 @@ args = [
   "scripts/mcp_launcher.py",
   "aminer",
   "--",
-  "/Users/longskyli/.local/bin/uv",
+  "uv",
   "run",
   "--directory",
   "mcp_servers_mac",

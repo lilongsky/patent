@@ -35,12 +35,12 @@ class AgentConfigurationConsistencyTests(unittest.TestCase):
             self.assertEqual(config["name"], name)
             self.assertEqual(config["model"], alias)
 
-        production_root = "/Users/longskyli/Desktop/Codex/patent/"
+        user_home_prefix = "/Users/"
         for path in sorted(AGENTS.glob("*.toml")):
             config = tomllib.loads(path.read_text(encoding="utf-8"))
             for server_name, server in config.get("mcp_servers", {}).items():
                 for value in (*server.get("args", []), server.get("command", "")):
-                    self.assertNotIn(production_root, str(value), f"{path.name}: {server_name}")
+                    self.assertNotIn(user_home_prefix, str(value), f"{path.name}: {server_name}")
 
     def test_common_boundaries_and_coordinator_action_route_are_present(self):
         agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")

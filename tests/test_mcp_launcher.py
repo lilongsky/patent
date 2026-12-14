@@ -62,7 +62,7 @@ def test_epo_configs_follow_the_active_checkout():
         assert args[:3] == [expected_launcher, "epo", "--"], path
         assert args[3] == expected_binary, path
         assert all(not Path(arg).is_absolute() for arg in args), path
-        assert all("/Users/longskyli/Desktop/Codex/patent/" not in arg for arg in args), path
+        assert all("/Users/" not in arg for arg in args), path
 
 
 def test_patent_startup_rebuilds_epo_before_codex():
