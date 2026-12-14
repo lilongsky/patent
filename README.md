@@ -360,6 +360,6 @@ python3 scripts/validate_workflow_contract.py --workspace
 
 ## License & Commercial Use
 
-本项目（`main` 与 `runtime/claudecode` 分支）在 **[PolyForm Noncommercial License 1.0.0](LICENSE)** 下提供非商业用途免费使用；**商业用途需另行获得 Changtian Li（`30872743+lilongsky@users.noreply.github.com`）的书面商业授权**，详见 [LICENSE](LICENSE)。
+本项目（`main` 与 `runtime/claudecode` 分支）在 **[PolyForm Noncommercial License 1.0.0](LICENSE)** 下提供非商业用途免费使用；**商业用途需另行获得 Changtian Li（`@lilongsky`）的书面商业授权**，商业授权事宜请通过 [GitHub Issues](https://github.com/lilongsky/patent/issues) 联系，详见 [LICENSE](LICENSE)。
 
 第三方项目与依赖声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。其中 `annas-mcp` 为可选外部二进制组件，**未随本仓库打包分发**；若用户自行安装或启用，须自行确保遵守所有适用法律法规及第三方服务条款。
