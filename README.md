@@ -386,7 +386,7 @@ python3 scripts/validate_workflow_contract.py --task "/absolute/path/to/workspac
 
 ## License & Commercial Use
 
-本项目（`main` 分支）基于 [PolyForm Noncommercial License 1.0.0](LICENSE) 发布，仅免费供**非商业用途**使用；任何商业使用均须向著作权人 **Changtian Li**（`30872743+lilongsky@users.noreply.github.com`）另行获取商业授权。第三方依赖与归属说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本项目（`main` 分支）基于 [PolyForm Noncommercial License 1.0.0](LICENSE) 发布，仅免费供**非商业用途**使用；任何商业使用均须向著作权人 **Changtian Li**（`@lilongsky`）另行获取商业授权，商业授权事宜请通过 [GitHub Issues](https://github.com/lilongsky/patent/issues) 联系。第三方依赖与归属说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 - 可选的 `annas-mcp` 为未随仓库打包的外部二进制文件；如启用，用户须自行确保遵守适用的法律法规与相关服务条款。
 - 已归档的实验分支 `codex/langgraph-rewrite-baseline` 不属于 `main` 发布版本（仍包含对 `pymupdf` 的历史引用）。
